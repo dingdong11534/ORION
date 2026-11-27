@@ -64,6 +64,7 @@ class VoskWakeWordListener:
         post_ack_suppress_seconds: float = 0.45,
         on_detected: Callable[[], None] | None = None,
         on_awaiting_command: Callable[[int], None] | None = None,
+        on_command_started: Callable[[], None] | None = None,
         on_command_timeout: Callable[[], None] | None = None,
         on_command_captured: Callable[[bytes, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -81,6 +82,7 @@ class VoskWakeWordListener:
 
         self._on_detected = on_detected
         self._on_awaiting_command = on_awaiting_command
+        self._on_command_started = on_command_started
         self._on_command_timeout = on_command_timeout
         self._on_command_captured = on_command_captured
         self._on_error = on_error
@@ -118,6 +120,7 @@ class VoskWakeWordListener:
         *,
         on_detected: Callable[[], None] | None = None,
         on_awaiting_command: Callable[[int], None] | None = None,
+        on_command_started: Callable[[], None] | None = None,
         on_command_timeout: Callable[[], None] | None = None,
         on_command_captured: Callable[[bytes, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -127,6 +130,8 @@ class VoskWakeWordListener:
                 self._on_detected = on_detected
             if on_awaiting_command is not None:
                 self._on_awaiting_command = on_awaiting_command
+            if on_command_started is not None:
+                self._on_command_started = on_command_started
             if on_command_timeout is not None:
                 self._on_command_timeout = on_command_timeout
             if on_command_captured is not None:
@@ -241,6 +246,15 @@ class VoskWakeWordListener:
             self._proc = None
             self._thread = None
 
+    def cancel_active_capture(self) -> bool:
+        """Abort awaiting_command or capturing_command and discard unfinished PCM."""
+        with self._lock:
+            was_active = self._phase != "idle"
+            self._phase = "idle"
+            self._command_chunks.clear()
+            self._rolling_buffer.clear()
+        return was_active
+
     def pause_by_user(self) -> None:
         with self._lock:
             self._paused_by_user = True
@@ -349,6 +363,7 @@ class VoskWakeWordListener:
                 self._capture_started_at = now
                 self._last_speech_at = now
                 await_cb = None
+                started_cb = self._on_command_started
             else:
                 self._phase = "awaiting_command"
                 self._command_chunks = []
@@ -356,11 +371,14 @@ class VoskWakeWordListener:
                 self._saw_post_wake_silence = False
                 self._last_countdown_emitted = math.ceil(self._awaiting_command_seconds)
                 await_cb = self._on_awaiting_command
+                started_cb = None
             detect_cb = self._on_detected
 
         rec.Reset()
         if detect_cb is not None:
             detect_cb()
+        if started_cb is not None:
+            started_cb()
         if await_cb is not None:
             await_cb(math.ceil(self._awaiting_command_seconds))
         return True
@@ -413,7 +431,16 @@ class VoskWakeWordListener:
                     self._command_chunks = [data]
                     self._capture_started_at = cur_time
                     self._last_speech_at = cur_time
-                    return False
+                    started_cb = self._on_command_started
+                    break_to_cb = True
+                else:
+                    started_cb = None
+                    break_to_cb = False
+            if break_to_cb:
+                if started_cb is not None:
+                    started_cb()
+                return False
+            with self._lock:
                 if elapsed_await >= self._awaiting_command_seconds:
                     self._phase = "idle"
                     self._command_chunks.clear()

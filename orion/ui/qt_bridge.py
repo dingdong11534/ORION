@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Property, QObject, QThreadPool, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QObject, Qt, QThread, QThreadPool, QUrl, Signal, Slot
 
 from orion.application.assistant_service import AssistantService
 from orion.application.contracts import (
@@ -193,6 +193,17 @@ class OrionBridge(QObject):
     voiceMachineChanged = Signal()
     voiceCommandResult = Signal(str, str)
     voiceNavigationRequested = Signal(str)
+    voiceEventRecorded = Signal(str, str, str)
+
+    # Internal thread-safe signals marshalled via QueuedConnection to OrionBridge's Qt thread
+    _wakeDetectedSignal = Signal()
+    _wakeAwaitingSignal = Signal(int)
+    _wakeCommandStartedSignal = Signal()
+    _wakeTimeoutSignal = Signal()
+    _wakeCapturedSignal = Signal(bytes, str)
+    _wakeErrorSignal = Signal(str)
+    _voiceEventSignal = Signal(str, str, str)
+    _voiceStageSignal = Signal(object, object, object, object)
 
     def __init__(
         self,
@@ -252,6 +263,37 @@ class OrionBridge(QObject):
         self._last_voice_command: str = ""
         self._last_voice_response: str = ""
         self._tts_muted: bool = False
+        self._voice_stage_label: str = "Listening for Hey ORION"
+        self._voice_transcript: str = ""
+        self._voice_intent_label: str = ""
+        self._voice_action_result: str = ""
+        self._active_voice_utterance_id: str = ""
+        self._cancelled_voice_utterance_ids: set[str] = set()
+
+        self._wakeDetectedSignal.connect(
+            self._on_wake_detected_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._wakeAwaitingSignal.connect(
+            self._on_wake_awaiting_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._wakeCommandStartedSignal.connect(
+            self._on_wake_command_started_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._wakeTimeoutSignal.connect(
+            self._on_wake_timeout_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._wakeCapturedSignal.connect(
+            self._on_wake_captured_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._wakeErrorSignal.connect(
+            self._on_wake_error_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._voiceEventSignal.connect(
+            self._on_voice_event_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
+        self._voiceStageSignal.connect(
+            self._on_voice_stage_on_qt_thread, Qt.ConnectionType.QueuedConnection
+        )
         self._voice_machine.add_listener(lambda _st: self.voiceMachineChanged.emit())
         if self._interaction_session is not None:
             self._interaction_session.add_listener(
@@ -2296,7 +2338,126 @@ class OrionBridge(QObject):
     def voiceNoticeText(self) -> str:
         return self._voice_machine.notice_text
 
+    @Property(str, notify=voiceMachineChanged)
+    def voiceStageLabel(self) -> str:
+        return self._voice_stage_label
+
+    @Property(str, notify=voiceMachineChanged)
+    def voiceTranscript(self) -> str:
+        return self._voice_transcript
+
+    @Property(str, notify=voiceMachineChanged)
+    def voiceIntentLabel(self) -> str:
+        return self._voice_intent_label
+
+    @Property(str, notify=voiceMachineChanged)
+    def voiceActionResult(self) -> str:
+        return self._voice_action_result
+
+    @Property(str, notify=voiceMachineChanged)
+    def activeUtteranceId(self) -> str:
+        return self._active_voice_utterance_id
+
+    @Property(bool, notify=voiceMachineChanged)
+    def canStopVoice(self) -> bool:
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        if self._voice_state in ("recording", "transcribing", "speaking"):
+            return True
+        return self._voice_machine.state in (
+            VoiceInteractionState.WAKE_ACKNOWLEDGEMENT,
+            VoiceInteractionState.AWAITING_COMMAND,
+            VoiceInteractionState.COMMAND_CAPTURE,
+            VoiceInteractionState.COMMAND_PROCESSING,
+            VoiceInteractionState.RESPONDING,
+        )
+
+    def _emit_voice_event(self, utt_id: str, event_name: str, detail: str = "") -> None:
+        """Emit structured [VOICE][id=...] log and queue UI event safely to Qt thread."""
+        if detail:
+            logger.info("[VOICE][id=%s] %s %s", utt_id or "-", event_name, detail)
+        else:
+            logger.info("[VOICE][id=%s] %s", utt_id or "-", event_name)
+        if QThread.currentThread() == self.thread():
+            self.voiceEventRecorded.emit(utt_id, event_name, detail)
+        else:
+            self._voiceEventSignal.emit(utt_id, event_name, detail)
+
+    @Slot(str, str, str)
+    def _on_voice_event_on_qt_thread(self, utt_id: str, event_name: str, detail: str) -> None:
+        self.voiceEventRecorded.emit(utt_id, event_name, detail)
+
+    def _update_voice_stage(
+        self,
+        *,
+        transcript: str | None = None,
+        intent_label: str | None = None,
+        action_result: str | None = None,
+        stage_label: str | None = None,
+    ) -> None:
+        if QThread.currentThread() == self.thread():
+            self._on_voice_stage_on_qt_thread(transcript, intent_label, action_result, stage_label)
+        else:
+            self._voiceStageSignal.emit(transcript, intent_label, action_result, stage_label)
+
+    @Slot(object, object, object, object)
+    def _on_voice_stage_on_qt_thread(
+        self,
+        transcript: object,
+        intent_label: object,
+        action_result: object,
+        stage_label: object,
+    ) -> None:
+        if transcript is not None:
+            self._voice_transcript = str(transcript)
+            if self._voice_transcript:
+                self._last_voice_command = self._voice_transcript
+        if intent_label is not None:
+            self._voice_intent_label = str(intent_label)
+        if action_result is not None:
+            self._voice_action_result = str(action_result)
+        if stage_label is not None:
+            self._voice_stage_label = str(stage_label)
+        self.voiceMachineChanged.emit()
+
+    def notify_wake_word_detected(self) -> None:
+        """Thread-safe wake detection entry point."""
+        if QThread.currentThread() == self.thread():
+            self._on_wake_detected_on_qt_thread()
+        else:
+            self._wakeDetectedSignal.emit()
+
+    @Slot()
+    def _on_wake_detected_on_qt_thread(self) -> None:
+        import uuid
+
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        self._active_voice_utterance_id = f"utt_{uuid.uuid4().hex[:8]}"
+        try:
+            self._voice_machine.transition(
+                VoiceInteractionState.WAKE_ACKNOWLEDGEMENT, reason="wake_detected"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Wake transition skipped: %s", exc)
+        self._update_voice_stage(
+            transcript="",
+            intent_label="",
+            action_result="",
+            stage_label="Heard you",
+        )
+        self._emit_voice_event(self._active_voice_utterance_id, "WAKE_DETECTED")
+        self.wakeWordDetected.emit()
+        self.wakeWordDiagnosticsChanged.emit()
+
     def on_awaiting_command(self, seconds_remaining: int) -> None:
+        if QThread.currentThread() == self.thread():
+            self._on_wake_awaiting_on_qt_thread(seconds_remaining)
+        else:
+            self._wakeAwaitingSignal.emit(int(seconds_remaining))
+
+    @Slot(int)
+    def _on_wake_awaiting_on_qt_thread(self, seconds_remaining: int) -> None:
         from orion.application.voice.interaction_machine import VoiceInteractionState
 
         try:
@@ -2306,9 +2467,104 @@ class OrionBridge(QObject):
         except Exception as exc:  # noqa: BLE001
             logger.debug("Awaiting command transition skipped: %s", exc)
         self._voice_machine.set_awaiting_seconds(seconds_remaining)
+        self._update_voice_stage(stage_label=f"Waiting for command — {seconds_remaining}s")
+        self._emit_voice_event(
+            self._active_voice_utterance_id,
+            "AWAITING_COMMAND",
+            f"remaining={seconds_remaining}s",
+        )
+
+    def on_command_started(self) -> None:
+        if QThread.currentThread() == self.thread():
+            self._on_wake_command_started_on_qt_thread()
+        else:
+            self._wakeCommandStartedSignal.emit()
+
+    @Slot()
+    def _on_wake_command_started_on_qt_thread(self) -> None:
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        try:
+            self._voice_machine.transition(
+                VoiceInteractionState.COMMAND_CAPTURE, reason="speech_onset"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Command started transition skipped: %s", exc)
+        self._update_voice_stage(stage_label="Recording your command")
+        self._emit_voice_event(self._active_voice_utterance_id, "COMMAND_STARTED")
 
     def on_command_timeout(self) -> None:
+        if QThread.currentThread() == self.thread():
+            self._on_wake_timeout_on_qt_thread()
+        else:
+            self._wakeTimeoutSignal.emit()
+
+    @Slot()
+    def _on_wake_timeout_on_qt_thread(self) -> None:
         self._voice_machine.return_to_standby(reason="awaiting_timeout", notice="No command heard")
+        self._update_voice_stage(stage_label="No command heard")
+        self._emit_voice_event(self._active_voice_utterance_id, "RETURNED_TO_STANDBY", "timeout")
+        self.wakeWordDiagnosticsChanged.emit()
+
+    def on_wake_error(self, err: str) -> None:
+        if QThread.currentThread() == self.thread():
+            self._on_wake_error_on_qt_thread(err)
+        else:
+            self._wakeErrorSignal.emit(str(err))
+
+    @Slot(str)
+    def _on_wake_error_on_qt_thread(self, err: str) -> None:
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        try:
+            self._voice_machine.transition(VoiceInteractionState.MICROPHONE_ERROR, error_reason=err)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Wake error transition skipped: %s", exc)
+        self._update_voice_stage(stage_label="Microphone error")
+        self._emit_voice_event(self._active_voice_utterance_id, "VOICE_ERROR", f"error={err}")
+        self.wakeWordDiagnosticsChanged.emit()
+
+    @Slot()
+    def stopVoiceInteraction(self) -> None:
+        """Stop/cancel active voice capture, processing, or speech playback safely."""
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        utt_id = self._active_voice_utterance_id
+        if utt_id:
+            self._cancelled_voice_utterance_ids.add(utt_id)
+
+        ww = getattr(self._interaction_session, "_wake_word", None)
+        if ww is not None and hasattr(ww, "cancel_active_capture"):
+            ww.cancel_active_capture()
+
+        if self._voice_service is not None:
+            if self._voice_state == "recording":
+                self._voice_service.cancel_recording()
+                self._set_voice_state("idle")
+            if (
+                self._voice_state == "speaking"
+                or self._voice_machine.state == VoiceInteractionState.RESPONDING
+            ):
+                self._voice_service.cancel_playback()
+                self._set_voice_state("idle")
+
+        if self._is_busy:
+            self.stopGeneration()
+
+        cur_state = self._voice_machine.state
+        notice = (
+            "Request cancelled"
+            if cur_state == VoiceInteractionState.COMMAND_PROCESSING
+            else "Command cancelled"
+        )
+        if cur_state not in (
+            VoiceInteractionState.MICROPHONE_PAUSED,
+            VoiceInteractionState.MICROPHONE_ERROR,
+        ):
+            self._voice_machine.return_to_standby(reason="user_stopped", notice=notice)
+        self._update_voice_stage(stage_label="Cancelled")
+        self._emit_voice_event(utt_id, "COMMAND_CANCELLED")
+        self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "user_stopped")
         self.wakeWordDiagnosticsChanged.emit()
 
     @Slot(bool)
@@ -2330,6 +2586,8 @@ class OrionBridge(QObject):
         self._voice_machine.transition(
             VoiceInteractionState.MICROPHONE_PAUSED, reason="user_paused"
         )
+        self._update_voice_stage(stage_label="Microphone paused")
+        self._emit_voice_event(self._active_voice_utterance_id, "MICROPHONE_PAUSED")
         self.wakeWordDiagnosticsChanged.emit()
 
     @Slot()
@@ -2342,6 +2600,8 @@ class OrionBridge(QObject):
                 VoiceInteractionState.MICROPHONE_ERROR,
                 error_reason="Wake-word listener or microphone unavailable.",
             )
+            self._update_voice_stage(stage_label="Microphone unavailable")
+            self._emit_voice_event(self._active_voice_utterance_id, "VOICE_ERROR", "unavailable")
             self.wakeWordDiagnosticsChanged.emit()
             return
         try:
@@ -2350,11 +2610,15 @@ class OrionBridge(QObject):
             else:
                 ww.start()
             self._voice_machine.return_to_standby(reason="user_resumed")
+            self._update_voice_stage(stage_label="Listening for Hey ORION")
+            self._emit_voice_event(self._active_voice_utterance_id, "MICROPHONE_RESUMED")
         except Exception as exc:  # noqa: BLE001
             self._voice_machine.transition(
                 VoiceInteractionState.MICROPHONE_ERROR,
                 error_reason=str(exc),
             )
+            self._update_voice_stage(stage_label="Microphone error")
+            self._emit_voice_event(self._active_voice_utterance_id, "VOICE_ERROR", str(exc))
         self.wakeWordDiagnosticsChanged.emit()
 
     @Slot()
@@ -2383,44 +2647,80 @@ class OrionBridge(QObject):
     def handle_captured_voice_command(
         self, pcm_s16le: bytes, utterance_id: str | None = None
     ) -> None:
-        """Process a captured voice utterance on a worker thread via the canonical pipeline."""
+        """Thread-safe entry point: marshal audio payload onto OrionBridge's Qt thread."""
+        import uuid
+
+        utt_id = utterance_id or self._active_voice_utterance_id or f"utt_{uuid.uuid4().hex[:8]}"
+        if QThread.currentThread() != self.thread():
+            self._wakeCapturedSignal.emit(pcm_s16le, utt_id)
+            return
+        self._on_wake_captured_on_qt_thread(pcm_s16le, utt_id)
+
+    @Slot(bytes, str)
+    def _on_wake_captured_on_qt_thread(self, pcm_s16le: bytes, utterance_id: str) -> None:
+        """Runs ONLY on OrionBridge's owning Qt thread to enqueue background processing."""
         import uuid
 
         from orion.application.voice.intent_router import VoiceIntentKind
         from orion.application.voice.interaction_machine import VoiceInteractionState
         from orion.application.voice.response_contract import VoiceResponseContractError
 
+        if self._is_shutting_down:
+            return
+        if self._voice_machine.state == VoiceInteractionState.MICROPHONE_PAUSED:
+            return
+
         corr_id = uuid.uuid4().hex[:6]
         utt_id = utterance_id or f"utt_{corr_id}"
+        if utt_id in self._cancelled_voice_utterance_ids:
+            return
+        self._active_voice_utterance_id = utt_id
+        self._emit_voice_event(utt_id, "COMMAND_AUDIO_COMPLETE", f"bytes={len(pcm_s16le)}")
+
         # Pin conversation ID, knowledge scope, and selected docs when the utterance is accepted
         pinned_cid = getattr(self._service, "active_conversation_id", None)
         pinned_scope = self._resolve_knowledge_scope(self.knowledgeMode)
         pinned_docs = self._get_active_selected_doc_ids()
         req_id = generate_request_id()
 
+        try:
+            self._voice_machine.transition(
+                VoiceInteractionState.COMMAND_PROCESSING, reason=f"transcribing:{corr_id}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Voice state transition skipped on processing (corr=%s): %s", corr_id, exc)
+        self._update_voice_stage(stage_label="Transcribing locally")
+
         def _run() -> tuple[str, ...]:
-            try:
-                self._voice_machine.transition(
-                    VoiceInteractionState.COMMAND_PROCESSING, reason=f"transcribing:{corr_id}"
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(
-                    "Voice state transition skipped on processing (corr=%s): %s", corr_id, exc
-                )
+            if utt_id in self._cancelled_voice_utterance_ids or self._is_shutting_down:
+                return ("voice_command_cancelled", utt_id)
             if self._voice_service is None:
                 self._voice_machine.return_to_standby(reason="no_voice_service")
                 return ("voice_command_done", "", "")
             try:
+                dur_est = len(pcm_s16le) / 32000.0
+                self._emit_voice_event(utt_id, "TRANSCRIPTION_STARTED", f"duration={dur_est:.2f}s")
                 res = self._voice_service.transcribe_pcm_bytes(pcm_s16le)
                 transcript = res.text
             except Exception as exc:
-                logger.exception("Voice transcription failed (corr=%s)", corr_id)
+                logger.exception("Voice transcription failed [id=%s corr=%s]", utt_id, corr_id)
+                self._emit_voice_event(utt_id, "VOICE_ERROR", f"corr={corr_id}")
                 self._voice_machine.return_to_standby(reason="empty_or_failed_stt")
+                self._update_voice_stage(stage_label="Command failed — see details")
                 return (
                     "voice_error",
                     str(getattr(exc, "code", "transcription_failed")),
                     f"Voice request failed. Diagnostic reference: {corr_id}.",
                 )
+
+            if utt_id in self._cancelled_voice_utterance_ids or self._is_shutting_down:
+                self._emit_voice_event(utt_id, "COMMAND_CANCELLED", "post_stt")
+                return ("voice_command_cancelled", utt_id)
+
+            self._emit_voice_event(
+                utt_id, "TRANSCRIPTION_COMPLETED", f"text_length={len(transcript)}"
+            )
+            self._update_voice_stage(transcript=transcript, stage_label=f"Heard: {transcript[:60]}")
 
             intent = self._intent_router.classify(transcript, utterance_id=utt_id)
             if intent.is_duplicate:
@@ -2431,7 +2731,12 @@ class OrionBridge(QObject):
                 self._voice_machine.return_to_standby(
                     reason="empty_wake_only", notice="No command heard"
                 )
+                self._update_voice_stage(stage_label="No command heard")
+                self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "empty_wake")
                 return ("voice_command_done", "", "")
+
+            self._emit_voice_event(utt_id, "INTENT_RECOGNIZED", f"intent={intent.kind.value}")
+            self._update_voice_stage(intent_label=intent.kind.value)
 
             if intent.kind == VoiceIntentKind.PAUSE_LISTENING:
                 self.pauseVoiceListening()
@@ -2446,17 +2751,25 @@ class OrionBridge(QObject):
                 VoiceIntentKind.MINIMIZE_TO_ORB,
                 VoiceIntentKind.SHOW_MAIN_WINDOW,
             ):
+                if utt_id in self._cancelled_voice_utterance_ids:
+                    return ("voice_command_cancelled", utt_id)
+                self._emit_voice_event(utt_id, "ACTION_STARTED", f"action={intent.kind.value}")
                 self.voiceNavigationRequested.emit(intent.kind.value)
+                action_label = intent.kind.value.replace("_", " ").title()
+                self._update_voice_stage(action_result=action_label, stage_label=action_label)
+                self._emit_voice_event(utt_id, "ACTION_COMPLETED", f"action={intent.kind.value}")
                 reply = f"Done: {intent.kind.value.replace('_', ' ')}."
-                self._speak_if_enabled(reply)
+                self._speak_if_enabled(reply, utt_id=utt_id)
                 return ("voice_command_done", transcript, reply)
 
             if intent.kind == VoiceIntentKind.AMBIGUOUS:
                 reply = intent.clarification_prompt
-                self._speak_if_enabled(reply)
+                self._speak_if_enabled(reply, utt_id=utt_id)
                 return ("voice_command_done", transcript, reply)
 
             # Conversational / Knowledge / Productivity via the canonical assistant pipeline
+            self._emit_voice_event(utt_id, "ASSISTANT_PROCESSING")
+            self._update_voice_stage(stage_label="Thinking...")
             refs_captured: list[dict[str, Any]] = []
             try:
                 reply_text = self._execute_canonical_assistant_request(
@@ -2469,60 +2782,78 @@ class OrionBridge(QObject):
                 )
             except VoiceResponseContractError as exc:
                 logger.exception(
-                    "Voice assistant contract/status error (corr=%s, status=%s)",
+                    "Voice assistant contract/status error [id=%s corr=%s status=%s]",
+                    utt_id,
                     corr_id,
                     exc.status,
                 )
+                self._emit_voice_event(utt_id, "VOICE_ERROR", f"corr={corr_id}")
                 self._voice_machine.return_to_standby(reason="assistant_contract_error")
+                self._update_voice_stage(stage_label="Command failed — see details")
                 return (
                     "voice_error",
                     "assistant_failed",
                     f"Voice request failed. Diagnostic reference: {corr_id}.",
                 )
             except Exception:
-                logger.exception("Voice assistant request failed (corr=%s)", corr_id)
+                logger.exception("Voice assistant request failed [id=%s corr=%s]", utt_id, corr_id)
+                self._emit_voice_event(utt_id, "VOICE_ERROR", f"corr={corr_id}")
                 self._voice_machine.return_to_standby(reason="assistant_exception")
+                self._update_voice_stage(stage_label="Command failed — see details")
                 return (
                     "voice_error",
                     "assistant_failed",
                     f"Voice request failed. Diagnostic reference: {corr_id}.",
                 )
+
+            if utt_id in self._cancelled_voice_utterance_ids or self._is_shutting_down:
+                self._emit_voice_event(utt_id, "COMMAND_CANCELLED", "post_assistant")
+                return ("voice_command_cancelled", utt_id)
+
+            self._emit_voice_event(utt_id, "ASSISTANT_RESPONSE_READY", f"chars={len(reply_text)}")
             if refs_captured:
                 self.responseReferences.emit(req_id, refs_captured)
             if reply_text:
-                self._speak_if_enabled(reply_text[:400])
+                self._speak_if_enabled(reply_text[:400], utt_id=utt_id)
             else:
                 self._voice_machine.return_to_standby(reason="empty_assistant_reply")
+                self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "empty_reply")
             return ("voice_command_done", transcript, reply_text)
 
         self._start_worker(req_id, _run)
 
-    def _speak_if_enabled(self, text: str) -> None:
+    def _speak_if_enabled(self, text: str, *, utt_id: str = "") -> None:
         from orion.application.voice.interaction_machine import VoiceInteractionState
 
+        if utt_id and utt_id in self._cancelled_voice_utterance_ids:
+            return
         if not text or self._voice_service is None or self._tts_muted:
             self._voice_machine.return_to_standby(reason="tts_skipped")
+            self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "tts_skipped")
             return
         if (
             not self._voice_service.settings.enabled
             or not self._voice_service._tts.is_model_available()
         ):
             self._voice_machine.return_to_standby(reason="tts_unavailable")
+            self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "tts_unavailable")
             return
         try:
             self._voice_machine.transition(
                 VoiceInteractionState.RESPONDING, reason="speaking_response"
             )
+            self._update_voice_stage(stage_label="Speaking response")
+            self._emit_voice_event(utt_id, "TTS_STARTED")
             self._voice_service.speak_text(text)
+            if not (utt_id and utt_id in self._cancelled_voice_utterance_ids):
+                self._emit_voice_event(utt_id, "TTS_COMPLETED")
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Spoken response failed: %s", exc)
+            logger.debug("Spoken response failed [id=%s]: %s", utt_id, exc)
         finally:
-            self._voice_machine.return_to_standby(reason="response_finished")
-
-    def notify_wake_word_detected(self) -> None:
-        """Thread-safe hook called when 'Hey ORION' is recognized."""
-        self.wakeWordDetected.emit()
-        self.wakeWordDiagnosticsChanged.emit()
+            if not (utt_id and utt_id in self._cancelled_voice_utterance_ids):
+                self._voice_machine.return_to_standby(reason="response_finished")
+                self._update_voice_stage(stage_label="Listening for Hey ORION")
+                self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "response_finished")
 
     @Slot()
     def refreshWakeWordDiagnostics(self) -> None:

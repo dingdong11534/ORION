@@ -522,6 +522,15 @@ ApplicationWindow {
                     }
 
                     OrionButton {
+                        objectName: "headerVoiceStopButton"
+                        visible: (typeof orion !== "undefined" && orion !== null) && orion.canStopVoice
+                        compact: true
+                        variant: "danger"
+                        text: "Stop"
+                        onClicked: if (typeof orion !== "undefined" && orion !== null) orion.stopVoiceInteraction()
+                    }
+
+                    OrionButton {
                         objectName: "headerMicToggleButton"
                         compact: true
                         variant: root.micIndicatorState === "paused" ? "primary" : "quiet"
@@ -775,6 +784,14 @@ ApplicationWindow {
                         }
                     }
                     OrionButton {
+                        objectName: "orbStopButton"
+                        visible: (typeof orion !== "undefined" && orion !== null) && orion.canStopVoice
+                        compact: true
+                        variant: "danger"
+                        text: "Stop"
+                        onClicked: if (typeof orion !== "undefined" && orion !== null) orion.stopVoiceInteraction()
+                    }
+                    OrionButton {
                         objectName: "orbMicButton"
                         compact: true
                         variant: (typeof orion !== "undefined" && orion !== null && orion.voiceState === "recording") ? "danger" : "secondary"
@@ -792,7 +809,8 @@ ApplicationWindow {
 
                 Text {
                     Layout.fillWidth: true
-                    text: root.micStatusText + " · Jobs: " + root.backgroundJobs.length
+                    text: ((typeof orion !== "undefined" && orion !== null && orion.voiceStageLabel) ? orion.voiceStageLabel : root.micStatusText)
+                        + " · Jobs: " + root.backgroundJobs.length
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontCaption
                     color: Theme.textSecondary

@@ -367,28 +367,15 @@ def main() -> int:
             interaction_session.on_wake_detected()
             # Never unlocks on wake-word alone; requires enrolled owner verification.
             interaction_session.verify_and_unlock(b"")
-            try:
-                voice_machine.transition(
-                    VoiceInteractionState.WAKE_ACKNOWLEDGEMENT, reason="wake_detected"
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Voice state transition skipped on wake: %s", exc)
             bridge.notify_wake_word_detected()
-
-        def _on_wake_error(err: str) -> None:
-            logger.warning("Wake-word listener error: %s", err)
-            try:
-                voice_machine.transition(VoiceInteractionState.MICROPHONE_ERROR, error_reason=err)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Voice state transition skipped on wake: %s", exc)
-            bridge.refreshWakeWordDiagnostics()
 
         wake_word_listener.set_callbacks(
             on_detected=_on_wake_phrase,
             on_awaiting_command=bridge.on_awaiting_command,
+            on_command_started=bridge.on_command_started,
             on_command_timeout=bridge.on_command_timeout,
             on_command_captured=bridge.handle_captured_voice_command,
-            on_error=_on_wake_error,
+            on_error=bridge.on_wake_error,
         )
         lifecycle = ApplicationLifecycle(
             single_instance=single_instance,

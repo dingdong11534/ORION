@@ -180,7 +180,6 @@ class VoiceService:
             with self._gate.acquire("stt"):
                 if self._cancel_flag.is_set():
                     return TranscriptionResult(text="", duration_seconds=dur)
-                self._tts.unload()
                 text = self._stt.transcribe(wav_path).strip()
             self._last_used_at = time.monotonic()
             self._schedule_idle_unload()
@@ -235,7 +234,6 @@ class VoiceService:
         try:
             dur = len(pcm_s16le) / float(sample_rate * 2)
             with self._gate.acquire("stt"):
-                self._tts.unload()
                 text = self._stt.transcribe(wav_path).strip()
             self._last_used_at = time.monotonic()
             self._schedule_idle_unload()
@@ -286,7 +284,6 @@ class VoiceService:
                     with self._gate.acquire("tts"):
                         if self._cancel_flag.is_set():
                             break
-                        self._stt.unload()
                         self._tts.synthesize_to_wav(sent, wav_path)
                     if self._cancel_flag.is_set():
                         break
