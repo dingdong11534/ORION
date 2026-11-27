@@ -2319,25 +2319,40 @@ class OrionBridge(QObject):
 
     def handle_captured_voice_command(self, pcm_s16le: bytes) -> None:
         """Process a captured voice utterance on a worker thread (STT -> Intent/Assistant -> TTS)."""
+        import uuid
+
         from orion.application.voice.intent_router import VoiceIntentKind
         from orion.application.voice.interaction_machine import VoiceInteractionState
+        from orion.application.voice.response_contract import (
+            VoiceResponseContractError,
+            extract_assistant_reply,
+        )
+
+        corr_id = uuid.uuid4().hex[:6]
 
         def _run() -> tuple[str, ...]:
             try:
                 self._voice_machine.transition(
-                    VoiceInteractionState.COMMAND_PROCESSING, reason="transcribing"
+                    VoiceInteractionState.COMMAND_PROCESSING, reason=f"transcribing:{corr_id}"
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Voice state transition skipped on processing: %s", exc)
+                logger.debug(
+                    "Voice state transition skipped on processing (corr=%s): %s", corr_id, exc
+                )
             if self._voice_service is None:
                 self._voice_machine.return_to_standby(reason="no_voice_service")
                 return ("voice_command_done", "", "")
             try:
                 res = self._voice_service.transcribe_pcm_bytes(pcm_s16le)
                 transcript = res.text
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
+                logger.exception("Voice transcription failed (corr=%s)", corr_id)
                 self._voice_machine.return_to_standby(reason="empty_or_failed_stt")
-                return ("voice_error", str(getattr(exc, "code", "transcription_failed")), str(exc))
+                return (
+                    "voice_error",
+                    str(getattr(exc, "code", "transcription_failed")),
+                    f"Voice request failed. Diagnostic reference: {corr_id}.",
+                )
 
             intent = self._intent_router.classify(transcript)
             if intent.is_duplicate:
@@ -2367,14 +2382,34 @@ class OrionBridge(QObject):
                 self._speak_if_enabled(reply)
                 return ("voice_command_done", transcript, reply)
 
-            # Conversational / Productivity / Knowledge request via existing AssistantService
+            # Conversational / Productivity / Knowledge request via AssistantService
             try:
                 assistant_resp = self._service.send_message(intent.normalized_text)
-                reply_text = (assistant_resp.text or "").strip()
-            except Exception as exc:  # noqa: BLE001
-                reply_text = f"Unable to process request: {exc}"
+                reply_text = extract_assistant_reply(assistant_resp)
+            except VoiceResponseContractError as exc:
+                logger.exception(
+                    "Voice assistant contract/status error (corr=%s, status=%s)",
+                    corr_id,
+                    exc.status,
+                )
+                self._voice_machine.return_to_standby(reason="assistant_contract_error")
+                return (
+                    "voice_error",
+                    "assistant_failed",
+                    f"Voice request failed. Diagnostic reference: {corr_id}.",
+                )
+            except Exception:
+                logger.exception("Voice assistant request failed (corr=%s)", corr_id)
+                self._voice_machine.return_to_standby(reason="assistant_exception")
+                return (
+                    "voice_error",
+                    "assistant_failed",
+                    f"Voice request failed. Diagnostic reference: {corr_id}.",
+                )
             if reply_text:
                 self._speak_if_enabled(reply_text[:400])
+            else:
+                self._voice_machine.return_to_standby(reason="empty_assistant_reply")
             return ("voice_command_done", transcript, reply_text)
 
         self._start_worker(generate_request_id(), _run)
