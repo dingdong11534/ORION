@@ -181,7 +181,7 @@ def test_voice_command_uses_assistant_message_content_and_logs_correlation_id(
     def _boom(*_args, **_kwargs):
         raise RuntimeError("Simulated backend crash XYZ")
 
-    assistant.send_message = _boom  # type: ignore[method-assign]
+    assistant.stream_message = _boom  # type: ignore[method-assign]
     qb_logger = logging.getLogger("orion.ui.qt_bridge")
     qb_logger.disabled = False
     qb_logger.addHandler(caplog.handler)

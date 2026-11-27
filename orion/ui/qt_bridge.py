@@ -1276,6 +1276,59 @@ class OrionBridge(QObject):
             message, mode, selected_document_ids, generate_request_id()
         )
 
+    @staticmethod
+    def _resolve_knowledge_scope(mode: str) -> KnowledgeScope:
+        norm_mode = (mode or "chat").strip().lower()
+        if norm_mode == "ask_knowledge":
+            return KnowledgeScope.ALL_INDEXED
+        if norm_mode == "selected_sources":
+            return KnowledgeScope.SELECTED_DOCUMENTS
+        if norm_mode == "web_search":
+            return KnowledgeScope.WEB_SEARCH
+        if norm_mode == "web_and_selected":
+            return KnowledgeScope.WEB_AND_SELECTED
+        return KnowledgeScope.NONE
+
+    def _get_active_selected_doc_ids(self) -> list[str]:
+        if hasattr(self._service, "get_active_selected_document_ids"):
+            return list(self._service.get_active_selected_document_ids())
+        cid = getattr(self._service, "active_conversation_id", None)
+        if cid and hasattr(self._service, "list_conversations"):
+            for conv in self._service.list_conversations():
+                if conv.id == cid:
+                    return list(getattr(conv, "selected_document_ids", ()) or ())
+        return []
+
+    def _execute_canonical_assistant_request(
+        self,
+        message: str,
+        *,
+        client_request_id: str,
+        conversation_id: str | None,
+        knowledge_scope: KnowledgeScope,
+        selected_document_ids: list[str],
+        on_chunk: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
+        on_references: Callable[[list[dict[str, Any]]], None] | None = None,
+        on_productivity_action: Callable[[dict[str, Any]], None] | None = None,
+    ) -> str:
+        """Canonical assistant execution path shared by typed chat and voice requests."""
+        accumulated: list[str] = []
+        for chunk in self._service.stream_message(
+            message,
+            client_request_id=client_request_id,
+            conversation_id=conversation_id,
+            on_thinking=on_thinking,
+            selected_document_ids=selected_document_ids,
+            on_references=on_references,
+            knowledge_scope=knowledge_scope,
+            on_productivity_action=on_productivity_action,
+        ):
+            accumulated.append(chunk)
+            if on_chunk is not None:
+                on_chunk(chunk)
+        return "".join(accumulated).strip()
+
     @Slot(str, str, list, str)
     def sendMessageWithScopeAndRequestId(
         self, message: str, mode: str, selected_document_ids: list, client_request_id: str
@@ -1294,18 +1347,7 @@ class OrionBridge(QObject):
             self.errorOccurred.emit("A request is already in progress. Please wait.")
             return
 
-        norm_mode = (mode or "chat").strip().lower()
-        if norm_mode == "ask_knowledge":
-            scope = KnowledgeScope.ALL_INDEXED
-        elif norm_mode == "selected_sources":
-            scope = KnowledgeScope.SELECTED_DOCUMENTS
-        elif norm_mode == "web_search":
-            scope = KnowledgeScope.WEB_SEARCH
-        elif norm_mode == "web_and_selected":
-            scope = KnowledgeScope.WEB_AND_SELECTED
-        else:
-            scope = KnowledgeScope.NONE
-
+        scope = self._resolve_knowledge_scope(mode)
         target_cid = self._service.active_conversation_id
         request_id = (client_request_id or "").strip() or generate_request_id()
         self._current_request_id = request_id
@@ -1314,27 +1356,25 @@ class OrionBridge(QObject):
         def _task(signals: WorkerSignals) -> tuple[str, ...]:
             accumulated: list[str] = []
             try:
-                for chunk in self._service.stream_message(
+                full_text = self._execute_canonical_assistant_request(
                     trimmed,
                     client_request_id=request_id,
                     conversation_id=target_cid,
-                    on_thinking=lambda t: signals.thinking.emit(request_id, t),
-                    selected_document_ids=doc_ids,
-                    on_references=lambda refs: signals.references.emit(request_id, refs),
                     knowledge_scope=scope,
+                    selected_document_ids=doc_ids,
+                    on_chunk=lambda c: (accumulated.append(c), signals.chunk.emit(request_id, c)),
+                    on_thinking=lambda t: signals.thinking.emit(request_id, t),
+                    on_references=lambda refs: signals.references.emit(request_id, refs),
                     on_productivity_action=lambda act: signals.productivity_action.emit(
                         request_id, act
                     ),
-                ):
-                    accumulated.append(chunk)
-                    signals.chunk.emit(request_id, chunk)
+                )
             except AssistantServiceInterruptedError as exc:
                 partial_text = exc.partial_content or "".join(accumulated)
                 convs = [_conv_to_dict(c) for c in self._service.list_conversations()]
                 active_id = self._service.active_conversation_id or ""
                 return ("send_message_interrupted", partial_text, convs, active_id)
 
-            full_text = "".join(accumulated)
             convs = [_conv_to_dict(c) for c in self._service.list_conversations()]
             active_id = self._service.active_conversation_id or ""
             return ("send_message_stream_result", full_text, convs, active_id)
@@ -2248,6 +2288,29 @@ class OrionBridge(QObject):
     def ttsMuted(self) -> bool:
         return self._tts_muted
 
+    @Property(int, notify=voiceMachineChanged)
+    def awaitingSecondsRemaining(self) -> int:
+        return self._voice_machine.awaiting_seconds
+
+    @Property(str, notify=voiceMachineChanged)
+    def voiceNoticeText(self) -> str:
+        return self._voice_machine.notice_text
+
+    def on_awaiting_command(self, seconds_remaining: int) -> None:
+        from orion.application.voice.interaction_machine import VoiceInteractionState
+
+        try:
+            self._voice_machine.transition(
+                VoiceInteractionState.AWAITING_COMMAND, reason="awaiting_command"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Awaiting command transition skipped: %s", exc)
+        self._voice_machine.set_awaiting_seconds(seconds_remaining)
+
+    def on_command_timeout(self) -> None:
+        self._voice_machine.return_to_standby(reason="awaiting_timeout", notice="No command heard")
+        self.wakeWordDiagnosticsChanged.emit()
+
     @Slot(bool)
     def setTtsMuted(self, muted: bool) -> None:
         val = bool(muted)
@@ -2317,18 +2380,23 @@ class OrionBridge(QObject):
             return
         self.speakMessage("ORION voice output is ready.")
 
-    def handle_captured_voice_command(self, pcm_s16le: bytes) -> None:
-        """Process a captured voice utterance on a worker thread (STT -> Intent/Assistant -> TTS)."""
+    def handle_captured_voice_command(
+        self, pcm_s16le: bytes, utterance_id: str | None = None
+    ) -> None:
+        """Process a captured voice utterance on a worker thread via the canonical pipeline."""
         import uuid
 
         from orion.application.voice.intent_router import VoiceIntentKind
         from orion.application.voice.interaction_machine import VoiceInteractionState
-        from orion.application.voice.response_contract import (
-            VoiceResponseContractError,
-            extract_assistant_reply,
-        )
+        from orion.application.voice.response_contract import VoiceResponseContractError
 
         corr_id = uuid.uuid4().hex[:6]
+        utt_id = utterance_id or f"utt_{corr_id}"
+        # Pin conversation ID, knowledge scope, and selected docs when the utterance is accepted
+        pinned_cid = getattr(self._service, "active_conversation_id", None)
+        pinned_scope = self._resolve_knowledge_scope(self.knowledgeMode)
+        pinned_docs = self._get_active_selected_doc_ids()
+        req_id = generate_request_id()
 
         def _run() -> tuple[str, ...]:
             try:
@@ -2354,10 +2422,16 @@ class OrionBridge(QObject):
                     f"Voice request failed. Diagnostic reference: {corr_id}.",
                 )
 
-            intent = self._intent_router.classify(transcript)
+            intent = self._intent_router.classify(transcript, utterance_id=utt_id)
             if intent.is_duplicate:
                 self._voice_machine.return_to_standby(reason="duplicate_suppressed")
                 return ("voice_command_done", transcript, "")
+
+            if intent.kind == VoiceIntentKind.EMPTY_WAKE:
+                self._voice_machine.return_to_standby(
+                    reason="empty_wake_only", notice="No command heard"
+                )
+                return ("voice_command_done", "", "")
 
             if intent.kind == VoiceIntentKind.PAUSE_LISTENING:
                 self.pauseVoiceListening()
@@ -2382,10 +2456,17 @@ class OrionBridge(QObject):
                 self._speak_if_enabled(reply)
                 return ("voice_command_done", transcript, reply)
 
-            # Conversational / Productivity / Knowledge request via AssistantService
+            # Conversational / Knowledge / Productivity via the canonical assistant pipeline
+            refs_captured: list[dict[str, Any]] = []
             try:
-                assistant_resp = self._service.send_message(intent.normalized_text)
-                reply_text = extract_assistant_reply(assistant_resp)
+                reply_text = self._execute_canonical_assistant_request(
+                    intent.normalized_text,
+                    client_request_id=req_id,
+                    conversation_id=pinned_cid,
+                    knowledge_scope=pinned_scope,
+                    selected_document_ids=pinned_docs,
+                    on_references=lambda refs: refs_captured.extend(refs),
+                )
             except VoiceResponseContractError as exc:
                 logger.exception(
                     "Voice assistant contract/status error (corr=%s, status=%s)",
@@ -2406,13 +2487,15 @@ class OrionBridge(QObject):
                     "assistant_failed",
                     f"Voice request failed. Diagnostic reference: {corr_id}.",
                 )
+            if refs_captured:
+                self.responseReferences.emit(req_id, refs_captured)
             if reply_text:
                 self._speak_if_enabled(reply_text[:400])
             else:
                 self._voice_machine.return_to_standby(reason="empty_assistant_reply")
             return ("voice_command_done", transcript, reply_text)
 
-        self._start_worker(generate_request_id(), _run)
+        self._start_worker(req_id, _run)
 
     def _speak_if_enabled(self, text: str) -> None:
         from orion.application.voice.interaction_machine import VoiceInteractionState

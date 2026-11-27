@@ -371,9 +371,6 @@ def main() -> int:
                 voice_machine.transition(
                     VoiceInteractionState.WAKE_ACKNOWLEDGEMENT, reason="wake_detected"
                 )
-                voice_machine.transition(
-                    VoiceInteractionState.COMMAND_CAPTURE, reason="capturing_utterance"
-                )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Voice state transition skipped on wake: %s", exc)
             bridge.notify_wake_word_detected()
@@ -388,6 +385,8 @@ def main() -> int:
 
         wake_word_listener.set_callbacks(
             on_detected=_on_wake_phrase,
+            on_awaiting_command=bridge.on_awaiting_command,
+            on_command_timeout=bridge.on_command_timeout,
             on_command_captured=bridge.handle_captured_voice_command,
             on_error=_on_wake_error,
         )

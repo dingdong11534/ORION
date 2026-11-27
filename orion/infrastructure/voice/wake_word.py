@@ -11,6 +11,7 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
 import wave
 from collections import deque
 from collections.abc import Callable
@@ -47,37 +48,40 @@ def pcm_to_wav_bytes(pcm_s16le: bytes, *, sample_rate: int = 16000, channels: in
 
 
 class VoskWakeWordListener:
-    """Single-stream PipeWire (pw-cat) + Vosk wake-word detector with rolling audio buffer.
-
-    Supports both 'Hey ORION' and standalone 'ORION' anywhere in an utterance,
-    preserving pre-wake audio in a bounded in-memory ring buffer and capturing
-    post-wake speech until silence/VAD or max_command_seconds.
-    """
+    """Single-stream PipeWire (pw-cat) + Vosk wake-word detector with two-stage & single-utterance capture."""
 
     def __init__(
         self,
         *,
         model_dir: Path | None = None,
         phrase: str = "hey orion",
-        cooldown_seconds: float = 3.0,
-        pre_roll_seconds: float = 3.5,
-        silence_timeout_seconds: float = 1.2,
-        max_command_seconds: float = 10.0,
+        cooldown_seconds: float = 2.5,
+        pre_roll_seconds: float = 10.0,
+        awaiting_command_seconds: float = 8.0,
+        silence_timeout_seconds: float = 1.0,
+        max_command_seconds: float = 20.0,
         vad_rms_threshold: float = 80.0,
+        post_ack_suppress_seconds: float = 0.25,
         on_detected: Callable[[], None] | None = None,
-        on_command_captured: Callable[[bytes], None] | None = None,
+        on_awaiting_command: Callable[[int], None] | None = None,
+        on_command_timeout: Callable[[], None] | None = None,
+        on_command_captured: Callable[[bytes, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
         self._model_dir = model_dir or (_voice_data_dir() / "vosk" / "vosk-model-small-en-us-0.15")
         self._phrase = _normalize_phrase_text(phrase)
         self._cooldown_seconds = max(0.5, float(cooldown_seconds))
         self._chunk_seconds = 0.125  # 4000 bytes at 16kHz s16le mono
-        self._pre_roll_chunks = max(4, int(pre_roll_seconds / self._chunk_seconds))
+        self._pre_roll_chunks = max(8, int(pre_roll_seconds / self._chunk_seconds))
+        self._awaiting_command_seconds = max(2.0, float(awaiting_command_seconds))
         self._silence_timeout_seconds = max(0.4, float(silence_timeout_seconds))
-        self._max_command_seconds = max(2.0, float(max_command_seconds))
+        self._max_command_seconds = max(3.0, float(max_command_seconds))
         self._vad_rms_threshold = float(vad_rms_threshold)
+        self._post_ack_suppress_seconds = max(0.0, float(post_ack_suppress_seconds))
 
         self._on_detected = on_detected
+        self._on_awaiting_command = on_awaiting_command
+        self._on_command_timeout = on_command_timeout
         self._on_command_captured = on_command_captured
         self._on_error = on_error
 
@@ -90,13 +94,16 @@ class VoskWakeWordListener:
         self._paused_for_ptt = False
         self._paused_by_user = False
         self._suppressed_for_tts = False
+        self._tts_resume_at = 0.0
 
-        self._rolling_buffer: deque[bytes] = deque(maxlen=self._pre_roll_chunks)
-        self._capturing_command = False
+        # Rolling buffer holds (chunk_bytes, rms) tuples in memory only
+        self._rolling_buffer: deque[tuple[bytes, float]] = deque(maxlen=self._pre_roll_chunks)
+        self._phase = "idle"  # "idle" | "awaiting_command" | "capturing_command"
         self._command_chunks: list[bytes] = []
+        self._await_started_at = 0.0
+        self._last_countdown_emitted = -1
         self._capture_started_at = 0.0
         self._last_speech_at = 0.0
-        self._saw_post_wake_speech = False
 
         self._last_trigger_monotonic = 0.0
         self._last_wake_at = ""
@@ -109,12 +116,18 @@ class VoskWakeWordListener:
         self,
         *,
         on_detected: Callable[[], None] | None = None,
-        on_command_captured: Callable[[bytes], None] | None = None,
+        on_awaiting_command: Callable[[int], None] | None = None,
+        on_command_timeout: Callable[[], None] | None = None,
+        on_command_captured: Callable[[bytes, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
         with self._lock:
             if on_detected is not None:
                 self._on_detected = on_detected
+            if on_awaiting_command is not None:
+                self._on_awaiting_command = on_awaiting_command
+            if on_command_timeout is not None:
+                self._on_command_timeout = on_command_timeout
             if on_command_captured is not None:
                 self._on_command_captured = on_command_captured
             if on_error is not None:
@@ -153,8 +166,8 @@ class VoskWakeWordListener:
                 status = "paused_for_ptt"
             elif self._suppressed_for_tts:
                 status = "suppressed_for_tts"
-            elif self._capturing_command:
-                status = "capturing_command"
+            elif self._phase != "idle":
+                status = self._phase
             elif self._last_error:
                 status = "error"
             elif self._running and thread_alive:
@@ -177,7 +190,7 @@ class VoskWakeWordListener:
                 "model_status": model_status,
                 "model_path": str(self._model_dir),
                 "thread_alive": thread_alive,
-                "command_capturing": self._capturing_command,
+                "command_capturing": self._phase == "capturing_command",
                 "paused_by_user": self._paused_by_user,
                 "last_wake_at": self._last_wake_at,
                 "last_init_at": self._last_init_at,
@@ -211,7 +224,7 @@ class VoskWakeWordListener:
             proc = self._proc
             thread = self._thread
             self._running = False
-            self._capturing_command = False
+            self._phase = "idle"
             self._command_chunks.clear()
             self._rolling_buffer.clear()
             self._capture_status = "paused" if self._paused_by_user else "stopped"
@@ -228,26 +241,22 @@ class VoskWakeWordListener:
             self._thread = None
 
     def pause_by_user(self) -> None:
-        """Explicit user pause: stops microphone capture and never silently reactivates."""
         with self._lock:
             self._paused_by_user = True
         self.stop()
 
     def resume_by_user(self) -> None:
-        """Explicit user resume: clears paused state and restarts microphone capture."""
         with self._lock:
             self._paused_by_user = False
         if self.is_available():
             self.start()
 
     def pause_for_ptt(self) -> None:
-        """Release microphone cleanly while push-to-talk is recording."""
         with self._lock:
             self._paused_for_ptt = True
         self.stop()
 
     def resume_after_ptt(self) -> None:
-        """Resume wake-word listening after push-to-talk finishes (unless user paused)."""
         with self._lock:
             self._paused_for_ptt = False
             paused_user = self._paused_by_user
@@ -255,11 +264,14 @@ class VoskWakeWordListener:
             self.start()
 
     def suppress_wake_for_playback(self, suppressed: bool) -> None:
-        """Prevent ORION's spoken TTS playback from triggering wake detection."""
         with self._lock:
             self._suppressed_for_tts = bool(suppressed)
             if suppressed:
                 self._rolling_buffer.clear()
+                self._phase = "idle"
+                self._command_chunks.clear()
+            else:
+                self._tts_resume_at = time.monotonic() + self._post_ack_suppress_seconds
 
     def _build_capture_cmd(self) -> list[str]:
         if shutil.which("pw-cat"):
@@ -290,7 +302,6 @@ class VoskWakeWordListener:
         return vosk.KaldiRecognizer(self._model, 16000, grammar)
 
     def matches_phrase(self, text: str) -> bool:
-        """Word-boundary-aware match for 'Hey ORION' or standalone 'ORION'."""
         normalized = _normalize_phrase_text(text)
         if not normalized:
             return False
@@ -303,39 +314,67 @@ class VoskWakeWordListener:
         samples = struct.unpack(f"<{count}h", data[: count * 2])
         return math.sqrt(sum(s * s for s in samples) / count)
 
-    def _begin_command_capture(self, rec: Any, now: float) -> bool:
+    def _trim_pre_roll_utterance(self, buf: list[tuple[bytes, float]]) -> list[bytes]:
+        """Trim leading silence so long sentences are preserved without dead air."""
+        first_speech_idx = None
+        for idx, (_chunk, rms) in enumerate(buf):
+            if rms >= self._vad_rms_threshold:
+                first_speech_idx = idx
+                break
+        if first_speech_idx is None:
+            return []
+        start_idx = max(0, first_speech_idx - 2)
+        return [chunk for chunk, _rms in buf[start_idx:]]
+
+    def _has_substantive_pre_wake_speech(self, trimmed: list[bytes]) -> bool:
+        # Standalone "Hey ORION" is typically <= 8 chunks (~1.0s). Longer pre-roll indicates
+        # a sentence like "Can you help me understand this, ORION?".
+        return len(trimmed) > 10
+
+    def _begin_wake_handling(self, rec: Any, now: float) -> bool:
         with self._lock:
-            if self._capturing_command:
+            if self._phase != "idle":
                 return False
             if (now - self._last_trigger_monotonic) < self._cooldown_seconds:
                 return False
             self._last_trigger_monotonic = now
             self._last_wake_at = datetime.now(UTC).isoformat()
-            self._capturing_command = True
-            self._command_chunks = list(self._rolling_buffer)
+            trimmed = self._trim_pre_roll_utterance(list(self._rolling_buffer))
             self._rolling_buffer.clear()
-            self._capture_started_at = now
-            self._last_speech_at = now
-            self._saw_post_wake_speech = False
-            cb = self._on_detected
+
+            if self._has_substantive_pre_wake_speech(trimmed):
+                self._phase = "capturing_command"
+                self._command_chunks = trimmed
+                self._capture_started_at = now
+                self._last_speech_at = now
+                await_cb = None
+            else:
+                self._phase = "awaiting_command"
+                self._command_chunks = []
+                self._await_started_at = now
+                self._last_countdown_emitted = math.ceil(self._awaiting_command_seconds)
+                await_cb = self._on_awaiting_command
+            detect_cb = self._on_detected
 
         rec.Reset()
-        if cb is not None:
-            cb()
+        if detect_cb is not None:
+            detect_cb()
+        if await_cb is not None:
+            await_cb(math.ceil(self._awaiting_command_seconds))
         return True
 
     def _finish_command_capture(self, rec: Any) -> bytes | None:
         with self._lock:
-            if not self._capturing_command:
+            if self._phase != "capturing_command":
                 return None
             pcm_bytes = b"".join(self._command_chunks)
             self._command_chunks.clear()
-            self._capturing_command = False
+            self._phase = "idle"
             cb = self._on_command_captured
 
         rec.Reset()
         if cb is not None and pcm_bytes:
-            cb(pcm_bytes)
+            cb(pcm_bytes, f"utt_{uuid.uuid4().hex[:10]}")
         return pcm_bytes
 
     def process_audio_chunk(
@@ -345,43 +384,65 @@ class VoskWakeWordListener:
         *,
         now: float | None = None,
     ) -> bool:
-        """Process one 16kHz s16le PCM chunk: rolling buffer, wake detection, or command VAD."""
+        """Process one 16kHz s16le PCM chunk through rolling buffer, wake, await, or capture."""
         cur_time = time.monotonic() if now is None else now
         rms = self._measure_pcm_rms(data)
 
         with self._lock:
             self._current_rms = rms
-            if self._suppressed_for_tts or self._paused_by_user:
+            if self._suppressed_for_tts or self._paused_by_user or cur_time < self._tts_resume_at:
                 return False
-            capturing = self._capturing_command
+            phase = self._phase
 
-        if capturing:
+        if phase == "awaiting_command":
+            timeout_cb = None
+            await_cb = None
+            rem_int = 0
+            with self._lock:
+                elapsed_await = cur_time - self._await_started_at
+                if (
+                    elapsed_await >= self._post_ack_suppress_seconds
+                    and rms >= self._vad_rms_threshold
+                ):
+                    self._phase = "capturing_command"
+                    self._command_chunks = [data]
+                    self._capture_started_at = cur_time
+                    self._last_speech_at = cur_time
+                    return False
+                if elapsed_await >= self._awaiting_command_seconds:
+                    self._phase = "idle"
+                    self._command_chunks.clear()
+                    timeout_cb = self._on_command_timeout
+                else:
+                    rem_int = max(1, math.ceil(self._awaiting_command_seconds - elapsed_await))
+                    if rem_int != self._last_countdown_emitted:
+                        self._last_countdown_emitted = rem_int
+                        await_cb = self._on_awaiting_command
+            if await_cb is not None:
+                await_cb(rem_int)
+            if timeout_cb is not None:
+                rec.Reset()
+                timeout_cb()
+            return False
+
+        if phase == "capturing_command":
             with self._lock:
                 self._command_chunks.append(data)
                 if rms >= self._vad_rms_threshold:
                     self._last_speech_at = cur_time
-                    self._saw_post_wake_speech = True
                 elapsed = cur_time - self._capture_started_at
                 silence_elapsed = cur_time - self._last_speech_at
                 should_finish = (
                     elapsed >= self._max_command_seconds
-                    or (
-                        self._saw_post_wake_speech
-                        and silence_elapsed >= self._silence_timeout_seconds
-                    )
-                    or (
-                        not self._saw_post_wake_speech
-                        and silence_elapsed >= max(1.8, self._silence_timeout_seconds)
-                    )
+                    or silence_elapsed >= self._silence_timeout_seconds
                 )
             if should_finish:
                 self._finish_command_capture(rec)
             return False
 
         with self._lock:
-            self._rolling_buffer.append(data)
+            self._rolling_buffer.append((data, rms))
 
-        matched = False
         if rec.AcceptWaveform(data):
             res = json.loads(rec.Result() or "{}")
             matched = self.matches_phrase(res.get("text", ""))
@@ -390,11 +451,10 @@ class VoskWakeWordListener:
             matched = self.matches_phrase(part.get("partial", ""))
 
         if matched:
-            return self._begin_command_capture(rec, cur_time)
+            return self._begin_wake_handling(rec, cur_time)
         return False
 
     def test_microphone_rms(self, duration_seconds: float = 0.5) -> float:
-        """Capture a short raw PCM sample to verify microphone input and return RMS."""
         if self.is_running:
             return self.get_diagnostics()["current_rms"]
         cmd = self._build_capture_cmd()
@@ -430,7 +490,7 @@ class VoskWakeWordListener:
                 self._last_init_at = datetime.now(UTC).isoformat()
 
             assert proc.stdout is not None
-            chunk_bytes = 4000  # ~125 ms at 16kHz s16le mono
+            chunk_bytes = 4000
             while not self._stop_event.is_set():
                 data = proc.stdout.read(chunk_bytes)
                 if not data:
@@ -459,7 +519,7 @@ class VoskWakeWordListener:
                 proc = self._proc
                 self._proc = None
                 self._running = False
-                self._capturing_command = False
+                self._phase = "idle"
                 self._command_chunks.clear()
                 if self._capture_status == "listening":
                     self._capture_status = "paused" if self._paused_by_user else "stopped"
@@ -480,11 +540,7 @@ class SpeakerVerificationStatus:
 
 
 class LocalSpeakerVerifier:
-    """Explicit local speaker verifier (disabled by default until owner enrolls).
-
-    Never auto-enrolls from arbitrary microphone input and never unlocks on
-    wake-word detection alone.
-    """
+    """Explicit local speaker verifier (disabled by default until owner enrolls)."""
 
     def __init__(self, *, voiceprint_path: Path | None = None, threshold: float = 0.92) -> None:
         self._path = voiceprint_path or (_voice_data_dir() / "owner_voiceprint.json")
@@ -512,7 +568,6 @@ class LocalSpeakerVerifier:
         )
 
     def enroll_from_pcm(self, pcm_s16le: bytes) -> None:
-        """Explicitly enroll owner voiceprint from a 16kHz s16le PCM sample."""
         vec = self._extract_features(pcm_s16le)
         if vec is None:
             raise ValueError("Sample too quiet or short for voiceprint enrollment.")

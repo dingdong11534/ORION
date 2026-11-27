@@ -1,8 +1,7 @@
-"""Deterministic voice intent classification for navigation, window, and mic controls."""
+"""Pure deterministic voice intent classification with utterance-ID deduplication."""
 
 import re
 import threading
-import time
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -19,6 +18,7 @@ class VoiceIntentKind(StrEnum):
     SHOW_MAIN_WINDOW = "show_main_window"
     PAUSE_LISTENING = "pause_listening"
     AMBIGUOUS = "ambiguous"
+    EMPTY_WAKE = "empty_wake"
     CONVERSATIONAL = "conversational"
 
 
@@ -32,13 +32,17 @@ class VoiceIntentResult:
     is_duplicate: bool = False
 
 
+_WAKE_VARIANTS = r"(?:hey|ok|okay|hi|hello)?\s*\borion\b"
+
+
 def normalize_voice_transcript(text: str) -> str:
-    """Normalize punctuation/case and strip leading/trailing address word 'ORION'."""
+    """Normalize punctuation/case and strip ORION address phrases at start, middle, or end."""
     cleaned = re.sub(r"[^a-z0-9\s']+", " ", (text or "").lower())
     cleaned = " ".join(cleaned.split())
-    cleaned = re.sub(r"^(?:hey|ok|okay|hi)\s+orion\b[\s,]*", "", cleaned)
-    cleaned = re.sub(r"^orion\b[\s,]*", "", cleaned)
+    cleaned = re.sub(rf"^{_WAKE_VARIANTS}[\s,]*", "", cleaned)
     cleaned = re.sub(r"[\s,]*\borion\b$", "", cleaned)
+    # Remove isolated mid-sentence vocative ", orion," if present
+    cleaned = re.sub(r"\s+\borion\b\s+", " ", cleaned)
     return " ".join(cleaned.split())
 
 
@@ -112,38 +116,36 @@ _INTENT_PATTERNS: list[tuple[VoiceIntentKind, tuple[re.Pattern[str], ...]]] = [
 
 
 class VoiceIntentRouter:
-    """Deterministic intent classifier with duplicate-submission suppression."""
+    """Pure deterministic intent classifier using utterance-ID deduplication."""
 
-    def __init__(self, *, dedup_window_seconds: float = 2.5) -> None:
-        self._dedup_window = max(0.5, float(dedup_window_seconds))
+    def __init__(self, *, max_seen_ids: int = 256) -> None:
+        self._max_seen_ids = max(16, int(max_seen_ids))
         self._lock = threading.Lock()
-        self._last_text = ""
-        self._last_ts = 0.0
+        self._seen_utterance_ids: list[str] = []
 
-    def classify(self, transcript: str) -> VoiceIntentResult:
+    def classify(self, transcript: str, *, utterance_id: str | None = None) -> VoiceIntentResult:
+        if utterance_id:
+            with self._lock:
+                if utterance_id in self._seen_utterance_ids:
+                    return VoiceIntentResult(
+                        kind=VoiceIntentKind.CONVERSATIONAL,
+                        normalized_text="",
+                        is_duplicate=True,
+                    )
+                self._seen_utterance_ids.append(utterance_id)
+                if len(self._seen_utterance_ids) > self._max_seen_ids:
+                    self._seen_utterance_ids.pop(0)
+
         raw_lower = " ".join(re.sub(r"[^a-z0-9\s']+", " ", (transcript or "").lower()).split())
-        # Special case: "open orion" without prefix stripping
         if raw_lower in ("open orion", "please open orion"):
             norm = raw_lower
         else:
             norm = normalize_voice_transcript(transcript)
 
-        now = time.monotonic()
-        with self._lock:
-            if norm and norm == self._last_text and (now - self._last_ts) < self._dedup_window:
-                return VoiceIntentResult(
-                    kind=VoiceIntentKind.CONVERSATIONAL,
-                    normalized_text=norm,
-                    is_duplicate=True,
-                )
-            self._last_text = norm
-            self._last_ts = now
-
         if not norm:
             return VoiceIntentResult(
-                kind=VoiceIntentKind.AMBIGUOUS,
+                kind=VoiceIntentKind.EMPTY_WAKE,
                 normalized_text="",
-                clarification_prompt="I heard my name, what would you like me to do?",
             )
 
         matched: list[VoiceIntentKind] = []

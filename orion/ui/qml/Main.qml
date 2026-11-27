@@ -34,6 +34,7 @@ ApplicationWindow {
     readonly property string lastVoiceCommand: (typeof orion !== "undefined" && orion !== null) ? orion.lastVoiceCommand : ""
     readonly property string lastVoiceResponse: (typeof orion !== "undefined" && orion !== null) ? orion.lastVoiceResponse : ""
     readonly property bool ttsMuted: (typeof orion !== "undefined" && orion !== null) ? orion.ttsMuted : false
+    readonly property int awaitingSecondsRemaining: (typeof orion !== "undefined" && orion !== null) ? orion.awaitingSecondsRemaining : 0
     readonly property int maxThinkingChars: 32768
 
     property string activePage: "home" // "home" | "chat" | "knowledge" | "workspace" | "productivity" | "settings"
@@ -207,6 +208,7 @@ ApplicationWindow {
         }
     }
     function micColorForState(st) {
+        if (st === "awaiting_command") return Theme.warning
         if (st === "command_capture") return Theme.danger
         if (st === "processing") return Theme.warning
         if (st === "speaking") return Theme.habit3
@@ -215,6 +217,7 @@ ApplicationWindow {
         return Theme.accent
     }
     function micShortBadge(st) {
+        if (st === "awaiting_command") return "WAIT " + root.awaitingSecondsRemaining + "s"
         if (st === "command_capture") return "REC"
         if (st === "processing") return "PROC"
         if (st === "speaking") return "SPEAK"

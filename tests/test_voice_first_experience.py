@@ -74,7 +74,7 @@ def test_voice_interaction_state_machine_transitions_and_indicators() -> None:
 
 
 def test_deterministic_voice_intent_router_and_deduplication() -> None:
-    router = VoiceIntentRouter(dedup_window_seconds=2.0)
+    router = VoiceIntentRouter()
 
     assert router.classify("Hey ORION, open your home screen.").kind == VoiceIntentKind.OPEN_HOME
     assert router.classify("ORION, open chat").kind == VoiceIntentKind.OPEN_CHAT
@@ -84,15 +84,20 @@ def test_deterministic_voice_intent_router_and_deduplication() -> None:
     assert router.classify("Go to the side").kind == VoiceIntentKind.MINIMIZE_TO_ORB
     assert router.classify("Open ORION").kind == VoiceIntentKind.SHOW_MAIN_WINDOW
     assert router.classify("Pause the microphone").kind == VoiceIntentKind.PAUSE_LISTENING
-    assert router.classify("ORION").kind == VoiceIntentKind.AMBIGUOUS
+    assert router.classify("ORION").kind == VoiceIntentKind.EMPTY_WAKE
 
-    first = router.classify("ORION, explain binary search.")
+    first = router.classify("ORION, explain binary search.", utterance_id="utt_1")
     assert first.kind == VoiceIntentKind.CONVERSATIONAL
     assert not first.is_duplicate
     assert first.normalized_text == "explain binary search"
 
-    dup = router.classify("ORION, explain binary search.")
+    # Same utterance_id is suppressed; a new utterance_id with identical text executes
+    dup = router.classify("ORION, explain binary search.", utterance_id="utt_1")
     assert dup.is_duplicate is True
+
+    repeat_cmd = router.classify("ORION, explain binary search.", utterance_id="utt_2")
+    assert repeat_cmd.is_duplicate is False
+    assert repeat_cmd.normalized_text == "explain binary search"
 
 
 def test_word_boundary_rolling_buffer_tts_suppression_and_pause() -> None:
@@ -113,7 +118,7 @@ def test_word_boundary_rolling_buffer_tts_suppression_and_pause() -> None:
     stt = WhisperCppSttAdapter()
     if listener.is_available() and tts.is_model_available() and stt.is_model_available():
         captured: list[bytes] = []
-        listener.set_callbacks(on_command_captured=lambda pcm: captured.append(pcm))
+        listener.set_callbacks(on_command_captured=lambda pcm, _utt: captured.append(pcm))
         rec = listener._ensure_recognizer()
 
         def _synth(phrase: str) -> bytes:
