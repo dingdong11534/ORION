@@ -332,13 +332,14 @@ class VoskWakeWordListener:
     def _trim_pre_roll_utterance(self, buf: list[tuple[bytes, float]]) -> list[bytes]:
         """Trim leading silence so long sentences are preserved without dead air."""
         first_speech_idx = None
+        onset_thresh = min(self._vad_rms_threshold, 35.0)
         for idx, (_chunk, rms) in enumerate(buf):
-            if rms >= self._vad_rms_threshold:
+            if rms >= onset_thresh:
                 first_speech_idx = idx
                 break
         if first_speech_idx is None:
             return []
-        start_idx = max(0, first_speech_idx - 2)
+        start_idx = max(0, first_speech_idx - 4)
         return [chunk for chunk, _rms in buf[start_idx:]]
 
     def _has_substantive_pre_wake_speech(self, trimmed: list[bytes]) -> bool:

@@ -2650,7 +2650,7 @@ class OrionBridge(QObject):
         """Thread-safe entry point: marshal audio payload onto OrionBridge's Qt thread."""
         import uuid
 
-        utt_id = utterance_id or self._active_voice_utterance_id or f"utt_{uuid.uuid4().hex[:8]}"
+        utt_id = utterance_id or f"utt_{uuid.uuid4().hex[:8]}"
         if QThread.currentThread() != self.thread():
             self._wakeCapturedSignal.emit(pcm_s16le, utt_id)
             return
