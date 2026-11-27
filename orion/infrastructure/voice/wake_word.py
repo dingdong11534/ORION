@@ -61,7 +61,7 @@ class VoskWakeWordListener:
         silence_timeout_seconds: float = 1.0,
         max_command_seconds: float = 20.0,
         vad_rms_threshold: float = 80.0,
-        post_ack_suppress_seconds: float = 0.25,
+        post_ack_suppress_seconds: float = 0.45,
         on_detected: Callable[[], None] | None = None,
         on_awaiting_command: Callable[[int], None] | None = None,
         on_command_timeout: Callable[[], None] | None = None,
@@ -101,6 +101,7 @@ class VoskWakeWordListener:
         self._phase = "idle"  # "idle" | "awaiting_command" | "capturing_command"
         self._command_chunks: list[bytes] = []
         self._await_started_at = 0.0
+        self._saw_post_wake_silence = False
         self._last_countdown_emitted = -1
         self._capture_started_at = 0.0
         self._last_speech_at = 0.0
@@ -352,6 +353,7 @@ class VoskWakeWordListener:
                 self._phase = "awaiting_command"
                 self._command_chunks = []
                 self._await_started_at = now
+                self._saw_post_wake_silence = False
                 self._last_countdown_emitted = math.ceil(self._awaiting_command_seconds)
                 await_cb = self._on_awaiting_command
             detect_cb = self._on_detected
@@ -400,8 +402,11 @@ class VoskWakeWordListener:
             rem_int = 0
             with self._lock:
                 elapsed_await = cur_time - self._await_started_at
+                if rms < self._vad_rms_threshold or elapsed_await >= 0.8:
+                    self._saw_post_wake_silence = True
                 if (
-                    elapsed_await >= self._post_ack_suppress_seconds
+                    self._saw_post_wake_silence
+                    and elapsed_await >= self._post_ack_suppress_seconds
                     and rms >= self._vad_rms_threshold
                 ):
                     self._phase = "capturing_command"
