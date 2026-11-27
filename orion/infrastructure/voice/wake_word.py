@@ -476,6 +476,9 @@ class VoskWakeWordListener:
         with self._lock:
             self._rolling_buffer.append((data, rms))
 
+        if rms < 1.0:
+            return False
+
         if rec.AcceptWaveform(data):
             res = json.loads(rec.Result() or "{}")
             matched = self.matches_phrase(res.get("text", ""))
