@@ -3,6 +3,7 @@
 import os
 import struct
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -136,7 +137,7 @@ def test_stage8_two_stage_pauses_timeout_and_single_utterance_e2e(tmp_path: Path
     silence = b"\x00\x00" * 2000
 
     # Scenarios 1, 2, 3: "Hey ORION" + 0.5s, 2.0s, 6.0s pause + "Open home"
-    t = 10.0
+    t = time.monotonic() + 1.0
     for pause_s in (0.5, 2.0, 6.0):
         captured.clear()
         t = _feed_chunks(listener, rec, wake_pcm, t)
