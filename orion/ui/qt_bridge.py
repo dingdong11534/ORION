@@ -1,6 +1,7 @@
 """Qt bridge exposing a thread-safe interface between QML and AssistantService."""
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -2661,9 +2662,11 @@ class OrionBridge(QObject):
         """Runs ONLY on OrionBridge's owning Qt thread to enqueue background processing."""
         import uuid
 
+        from orion.application.voice.contracts import VoiceErrorCode
         from orion.application.voice.intent_router import VoiceIntentKind
         from orion.application.voice.interaction_machine import VoiceInteractionState
         from orion.application.voice.response_contract import VoiceResponseContractError
+        from orion.application.voice.voice_service import VoiceServiceError
 
         if self._is_shutting_down:
             return
@@ -2703,6 +2706,16 @@ class OrionBridge(QObject):
                 res = self._voice_service.transcribe_pcm_bytes(pcm_s16le)
                 transcript = res.text
             except Exception as exc:
+                if (
+                    isinstance(exc, VoiceServiceError)
+                    and exc.code == VoiceErrorCode.EMPTY_TRANSCRIPTION
+                ):
+                    self._voice_machine.return_to_standby(
+                        reason="empty_transcription", notice="No command heard"
+                    )
+                    self._update_voice_stage(stage_label="No command heard")
+                    self._emit_voice_event(utt_id, "RETURNED_TO_STANDBY", "empty_transcription")
+                    return ("voice_command_done", "", "")
                 logger.exception("Voice transcription failed [id=%s corr=%s]", utt_id, corr_id)
                 self._emit_voice_event(utt_id, "VOICE_ERROR", f"corr={corr_id}")
                 self._voice_machine.return_to_standby(reason="empty_or_failed_stt")
@@ -2736,6 +2749,18 @@ class OrionBridge(QObject):
                 return ("voice_command_done", "", "")
 
             self._emit_voice_event(utt_id, "INTENT_RECOGNIZED", f"intent={intent.kind.value}")
+            if os.environ.get("ORION_VOICE_DIAGNOSTIC_TRANSCRIPTS", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            ):
+                logger.info(
+                    "[VOICE][id=%s] DIAGNOSTIC_TRANSCRIPT intent=%s raw=%r normalized=%r",
+                    utt_id,
+                    intent.kind.value,
+                    transcript[:200],
+                    intent.normalized_text[:200],
+                )
             self._update_voice_stage(intent_label=intent.kind.value)
 
             if intent.kind == VoiceIntentKind.PAUSE_LISTENING:

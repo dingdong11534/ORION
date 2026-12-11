@@ -5,6 +5,8 @@ import threading
 from dataclasses import dataclass
 from enum import StrEnum
 
+from orion.application.voice.text_cleaner import sanitize_stt_transcript
+
 
 class VoiceIntentKind(StrEnum):
     """Deterministic voice command categories."""
@@ -37,7 +39,8 @@ _WAKE_VARIANTS = r"(?:hey|ok|okay|hi|hello)?\s*\borion\b"
 
 def normalize_voice_transcript(text: str) -> str:
     """Normalize punctuation/case and strip ORION address phrases at start, middle, or end."""
-    cleaned = re.sub(r"[^a-z0-9\s']+", " ", (text or "").lower())
+    sanitized = sanitize_stt_transcript(text)
+    cleaned = re.sub(r"[^a-z0-9\s']+", " ", sanitized.lower())
     cleaned = " ".join(cleaned.split())
     cleaned = re.sub(rf"^{_WAKE_VARIANTS}[\s,]*", "", cleaned)
     cleaned = re.sub(r"[\s,]*\borion\b$", "", cleaned)
@@ -136,11 +139,12 @@ class VoiceIntentRouter:
                 if len(self._seen_utterance_ids) > self._max_seen_ids:
                     self._seen_utterance_ids.pop(0)
 
-        raw_lower = " ".join(re.sub(r"[^a-z0-9\s']+", " ", (transcript or "").lower()).split())
+        sanitized = sanitize_stt_transcript(transcript)
+        raw_lower = " ".join(re.sub(r"[^a-z0-9\s']+", " ", sanitized.lower()).split())
         if raw_lower in ("open orion", "please open orion"):
             norm = raw_lower
         else:
-            norm = normalize_voice_transcript(transcript)
+            norm = normalize_voice_transcript(sanitized)
 
         if not norm:
             return VoiceIntentResult(

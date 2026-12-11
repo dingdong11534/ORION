@@ -20,7 +20,7 @@ from orion.application.voice.ports import (
     SpeechToTextPort,
     TextToSpeechPort,
 )
-from orion.application.voice.text_cleaner import split_sentences_for_tts
+from orion.application.voice.text_cleaner import sanitize_stt_transcript, split_sentences_for_tts
 
 
 class VoiceServiceError(Exception):
@@ -180,7 +180,7 @@ class VoiceService:
             with self._gate.acquire("stt"):
                 if self._cancel_flag.is_set():
                     return TranscriptionResult(text="", duration_seconds=dur)
-                text = self._stt.transcribe(wav_path).strip()
+                text = sanitize_stt_transcript(self._stt.transcribe(wav_path))
             self._last_used_at = time.monotonic()
             self._schedule_idle_unload()
             if not text:
@@ -234,7 +234,7 @@ class VoiceService:
         try:
             dur = len(pcm_s16le) / float(sample_rate * 2)
             with self._gate.acquire("stt"):
-                text = self._stt.transcribe(wav_path).strip()
+                text = sanitize_stt_transcript(self._stt.transcribe(wav_path))
             self._last_used_at = time.monotonic()
             self._schedule_idle_unload()
             if not text:

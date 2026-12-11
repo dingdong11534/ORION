@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from orion.application.voice.text_cleaner import sanitize_stt_transcript
 from orion.infrastructure.voice.audio_io import _voice_data_dir
 
 
@@ -42,7 +43,8 @@ class WhisperCppSttAdapter:
     def transcribe(self, wav_path: Path) -> str:
         model = self._ensure_loaded()
         segs = model.transcribe(str(wav_path))
-        return " ".join(s.text.strip() for s in segs if getattr(s, "text", "").strip()).strip()
+        raw = " ".join(s.text.strip() for s in segs if getattr(s, "text", "").strip()).strip()
+        return sanitize_stt_transcript(raw)
 
     def unload(self) -> None:
         with self._lock:

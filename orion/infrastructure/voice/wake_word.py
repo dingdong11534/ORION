@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from orion.infrastructure.voice.audio_io import StreamingDcBlocker
+
 logger = logging.getLogger(__name__)
 
 _WAKE_BOUNDARY_RE = re.compile(r"\b(?:hey\s+)?orion\b")
@@ -62,6 +64,11 @@ class VoskWakeWordListener:
         max_command_seconds: float = 20.0,
         vad_rms_threshold: float = 80.0,
         post_ack_suppress_seconds: float = 0.45,
+        noise_onset_multiplier: float = 2.2,
+        noise_onset_margin: float = 50.0,
+        noise_endpoint_multiplier: float = 1.65,
+        noise_endpoint_margin: float = 35.0,
+        min_onset_chunks: int = 2,
         on_detected: Callable[[], None] | None = None,
         on_awaiting_command: Callable[[int], None] | None = None,
         on_command_started: Callable[[], None] | None = None,
@@ -79,6 +86,11 @@ class VoskWakeWordListener:
         self._max_command_seconds = max(3.0, float(max_command_seconds))
         self._vad_rms_threshold = float(vad_rms_threshold)
         self._post_ack_suppress_seconds = max(0.0, float(post_ack_suppress_seconds))
+        self._noise_onset_multiplier = max(1.1, float(noise_onset_multiplier))
+        self._noise_onset_margin = max(0.0, float(noise_onset_margin))
+        self._noise_endpoint_multiplier = max(1.0, float(noise_endpoint_multiplier))
+        self._noise_endpoint_margin = max(0.0, float(noise_endpoint_margin))
+        self._min_onset_chunks = max(1, int(min_onset_chunks))
 
         self._on_detected = on_detected
         self._on_awaiting_command = on_awaiting_command
@@ -98,10 +110,27 @@ class VoskWakeWordListener:
         self._suppressed_for_tts = False
         self._tts_resume_at = 0.0
 
+        # Audio preprocessing, startup transient guard, and adaptive noise-floor estimator
+        self._dc_blocker = StreamingDcBlocker(coeff=0.995)
+        self._prev_raw_mean = 0.0
+        self._has_prev_raw_mean = False
+        self._transient_streak = 0
+        self._dc_settle_cooldown = 0
+        self._idle_rms_window: deque[float] = deque(maxlen=48)
+        self._steady_idle_window: deque[float] = deque(maxlen=16)
+        self._noise_floor_rms: float | None = None
+
         # Rolling buffer holds (chunk_bytes, rms) tuples in memory only
         self._rolling_buffer: deque[tuple[bytes, float]] = deque(maxlen=self._pre_roll_chunks)
         self._phase = "idle"  # "idle" | "awaiting_command" | "capturing_command"
         self._command_chunks: list[bytes] = []
+        self._command_active_chunks = 0
+        self._command_peak_rms = 0.0
+        self._await_ring: deque[tuple[bytes, float]] = deque(maxlen=8)
+        self._await_onset_streak = 0
+        self._idle_speech_hangover = 0
+        self._vosk_was_active = False
+        self._partial_orion_streak = 0
         self._await_started_at = 0.0
         self._saw_post_wake_silence = False
         self._last_countdown_emitted = -1
@@ -114,6 +143,87 @@ class VoskWakeWordListener:
         self._current_rms = 0.0
         self._last_error = ""
         self._capture_status = "stopped"
+
+    def _clear_active_state_locked(self) -> None:
+        """Reset transient phase/capture buffers (caller holds self._lock)."""
+        self._phase = "idle"
+        self._command_chunks.clear()
+        self._command_active_chunks = 0
+        self._command_peak_rms = 0.0
+        self._await_ring.clear()
+        self._await_onset_streak = 0
+        self._idle_speech_hangover = 0
+        self._vosk_was_active = False
+        self._partial_orion_streak = 0
+        self._rolling_buffer.clear()
+        self._steady_idle_window.clear()
+
+    def _reset_stream_preprocessing(self) -> None:
+        """Reset DC blocker, transient tracking, and ambient baseline on stream open."""
+        self._dc_blocker.reset()
+        self._prev_raw_mean = 0.0
+        self._has_prev_raw_mean = False
+        self._transient_streak = 0
+        self._dc_settle_cooldown = 0
+        self._idle_rms_window.clear()
+        self._steady_idle_window.clear()
+        self._noise_floor_rms = None
+        self._clear_active_state_locked()
+
+    def _compute_vad_thresholds(self) -> tuple[float, float]:
+        """Return (onset_threshold, endpoint_threshold) with hysteresis from noise floor."""
+        nf = self._noise_floor_rms
+        if nf is None or nf < 1.0:
+            onset = self._vad_rms_threshold
+            endpoint = max(10.0, self._vad_rms_threshold * 0.65)
+            return onset, endpoint
+        onset = max(
+            self._vad_rms_threshold,
+            nf * self._noise_onset_multiplier + self._noise_onset_margin,
+        )
+        raw_endpoint = nf * self._noise_endpoint_multiplier + self._noise_endpoint_margin
+        endpoint = max(self._vad_rms_threshold * 0.65, min(onset * 0.85, raw_endpoint))
+        return onset, endpoint
+
+    @property
+    def speech_onset_threshold(self) -> float:
+        with self._lock:
+            return self._compute_vad_thresholds()[0]
+
+    @property
+    def speech_endpoint_threshold(self) -> float:
+        with self._lock:
+            return self._compute_vad_thresholds()[1]
+
+    @property
+    def noise_floor_rms(self) -> float:
+        with self._lock:
+            return self._noise_floor_rms or 0.0
+
+    def _update_noise_floor(self, rms: float) -> None:
+        """Update idle ambient noise-floor estimate without letting speech inflate it."""
+        if rms < 1.0:
+            return
+        cur_nf = self._noise_floor_rms
+        ambient_cap = 500.0 if cur_nf is None else max(500.0, cur_nf * 1.65)
+        if rms <= ambient_cap:
+            self._steady_idle_window.append(rms)
+            self._idle_rms_window.append(rms)
+        elif rms <= 1200.0:
+            self._steady_idle_window.append(rms)
+            if len(self._steady_idle_window) >= 14:
+                lo = min(self._steady_idle_window)
+                hi = max(self._steady_idle_window)
+                if lo >= 1.0 and (hi / lo) <= 2.2:
+                    self._idle_rms_window.extend(self._steady_idle_window)
+        else:
+            # Active speech (>1200 RMS) interrupts any continuous steady-ambient run
+            # so speech chunks can never bootstrap a speech-level noise floor.
+            self._steady_idle_window.clear()
+
+        if self._idle_rms_window:
+            vals = sorted(self._idle_rms_window)
+            self._noise_floor_rms = vals[len(vals) // 2]
 
     def set_callbacks(
         self,
@@ -187,12 +297,16 @@ class VoskWakeWordListener:
                 if self._model is not None
                 else ("available" if self._model_dir.is_dir() else "missing")
             )
+            onset_thresh, endpoint_thresh = self._compute_vad_thresholds()
             return {
                 "input_source": self._capture_backend(),
                 "capture_status": status,
                 "sample_rate": 16000,
                 "channels": 1,
                 "current_rms": round(self._current_rms, 1),
+                "noise_floor_rms": round(self._noise_floor_rms or 0.0, 1),
+                "onset_threshold_rms": round(onset_thresh, 1),
+                "endpoint_threshold_rms": round(endpoint_thresh, 1),
                 "model_status": model_status,
                 "model_path": str(self._model_dir),
                 "thread_alive": thread_alive,
@@ -230,9 +344,7 @@ class VoskWakeWordListener:
             proc = self._proc
             thread = self._thread
             self._running = False
-            self._phase = "idle"
-            self._command_chunks.clear()
-            self._rolling_buffer.clear()
+            self._clear_active_state_locked()
             self._capture_status = "paused" if self._paused_by_user else "stopped"
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -250,9 +362,7 @@ class VoskWakeWordListener:
         """Abort awaiting_command or capturing_command and discard unfinished PCM."""
         with self._lock:
             was_active = self._phase != "idle"
-            self._phase = "idle"
-            self._command_chunks.clear()
-            self._rolling_buffer.clear()
+            self._clear_active_state_locked()
         return was_active
 
     def pause_by_user(self) -> None:
@@ -282,9 +392,7 @@ class VoskWakeWordListener:
         with self._lock:
             self._suppressed_for_tts = bool(suppressed)
             if suppressed:
-                self._rolling_buffer.clear()
-                self._phase = "idle"
-                self._command_chunks.clear()
+                self._clear_active_state_locked()
             else:
                 self._tts_resume_at = time.monotonic() + self._post_ack_suppress_seconds
 
@@ -322,6 +430,26 @@ class VoskWakeWordListener:
             return False
         return bool(_WAKE_BOUNDARY_RE.search(normalized))
 
+    def _classify_wake_hypothesis(self, text: str) -> tuple[bool, str]:
+        """Classify a Vosk hypothesis as ``(is_wake, mode)`` while filtering onset noise.
+
+        Final/partial non-phrase hypotheses such as ``"orion [unk]"`` or ``"[unk] orion hey"``
+        often arise from speech-onset phoneme confusions (e.g. ``"Can you..."`` or ``"Open..."``)
+        followed by unrelated words and are rejected here unless the full wake phrase is present.
+        """
+        raw = (text or "").strip().lower()
+        if not raw or not self.matches_phrase(raw):
+            return False, ""
+        norm = _normalize_phrase_text(raw)
+        if self._phrase and self._phrase in norm:
+            return True, "phrase"
+        if raw.endswith("[unk]"):
+            return False, ""
+        tokens = norm.split()
+        if not tokens or tokens[-1] != "orion" or tokens[-2:] == ["orion", "orion"]:
+            return False, ""
+        return True, ("trailing_orion" if raw.startswith("[unk]") else "onset_orion")
+
     def _measure_pcm_rms(self, data: bytes) -> float:
         count = len(data) // 2
         if count == 0:
@@ -329,22 +457,68 @@ class VoskWakeWordListener:
         samples = struct.unpack(f"<{count}h", data[: count * 2])
         return math.sqrt(sum(s * s for s in samples) / count)
 
+    def _consume_dc_transient(self, raw_mean: float, ac_rms: float) -> bool:
+        """Detect hardware capture startup DC steps so they do not pollute buffers or noise floor."""
+        dc_jump = abs(raw_mean - self._prev_raw_mean) if self._has_prev_raw_mean else 0.0
+        is_large_dc = abs(raw_mean) >= 350.0 and abs(raw_mean) > ac_rms
+        is_step_edge = (
+            self._has_prev_raw_mean and abs(self._prev_raw_mean) >= 500.0 and dc_jump >= 1000.0
+        )
+        self._prev_raw_mean = raw_mean
+        self._has_prev_raw_mean = True
+
+        if is_large_dc and self._transient_streak < 14:
+            self._transient_streak += 1
+            self._dc_settle_cooldown = 1
+            return True
+        if is_step_edge or self._dc_settle_cooldown > 0:
+            self._dc_settle_cooldown = max(0, self._dc_settle_cooldown - 1)
+            return True
+        self._transient_streak = 0
+        return False
+
+    def _extract_pre_wake_utterance(
+        self, buf: list[tuple[bytes, float]]
+    ) -> tuple[list[bytes], int, float]:
+        """Extract only the final contiguous utterance reaching wake, plus short lead-in."""
+        if not buf:
+            return [], 0, 0.0
+        _onset_thresh, endpoint_thresh = self._compute_vad_thresholds()
+        quiet_run = 0
+        found_speech = False
+        earliest_speech_idx = len(buf)
+        for idx in range(len(buf) - 1, -1, -1):
+            _chunk, rms = buf[idx]
+            if rms >= endpoint_thresh:
+                found_speech = True
+                earliest_speech_idx = idx
+                quiet_run = 0
+            elif found_speech:
+                quiet_run += 1
+                if quiet_run >= 16:  # >= 2.0s silence gap separates earlier unrelated audio
+                    break
+        if not found_speech:
+            return [], 0, 0.0
+        start_idx = max(0, earliest_speech_idx - 4)
+        sliced = buf[start_idx:]
+        active_chunks = sum(
+            max(1, len(chunk) // 4000) for chunk, rms in sliced if rms >= endpoint_thresh
+        )
+        peak_rms = max((rms for _chunk, rms in sliced), default=0.0)
+        return [chunk for chunk, _rms in sliced], active_chunks, peak_rms
+
     def _trim_pre_roll_utterance(self, buf: list[tuple[bytes, float]]) -> list[bytes]:
         """Trim leading silence so long sentences are preserved without dead air."""
-        first_speech_idx = None
-        onset_thresh = min(self._vad_rms_threshold, 35.0)
-        for idx, (_chunk, rms) in enumerate(buf):
-            if rms >= onset_thresh:
-                first_speech_idx = idx
-                break
-        if first_speech_idx is None:
-            return []
-        start_idx = max(0, first_speech_idx - 4)
-        return [chunk for chunk, _rms in buf[start_idx:]]
+        chunks, _active, _peak = self._extract_pre_wake_utterance(buf)
+        return chunks
 
-    def _has_substantive_pre_wake_speech(self, trimmed: list[bytes]) -> bool:
-        # Standalone "Hey ORION" is typically <= 8 chunks (~1.0s). Longer pre-roll indicates
-        # a sentence like "Can you help me understand this, ORION?".
+    def _has_substantive_pre_wake_speech(
+        self, trimmed: list[bytes], *, active_speech_chunks: int | None = None
+    ) -> bool:
+        # Standalone "Hey ORION" has <= 6 active speech chunks (~0.75s) before match.
+        # Longer active speech indicates a pre-wake command/sentence like "Open chat, ORION?".
+        if active_speech_chunks is not None:
+            return active_speech_chunks > 7
         return len(trimmed) > 10
 
     def _begin_wake_handling(self, rec: Any, now: float) -> bool:
@@ -355,12 +529,24 @@ class VoskWakeWordListener:
                 return False
             self._last_trigger_monotonic = now
             self._last_wake_at = datetime.now(UTC).isoformat()
-            trimmed = self._trim_pre_roll_utterance(list(self._rolling_buffer))
+            trimmed, active_pre_chunks, peak_pre_rms = self._extract_pre_wake_utterance(
+                list(self._rolling_buffer)
+            )
             self._rolling_buffer.clear()
+            self._steady_idle_window.clear()
+            self._await_ring.clear()
+            self._await_onset_streak = 0
+            self._idle_speech_hangover = 0
+            self._vosk_was_active = False
+            self._partial_orion_streak = 0
 
-            if self._has_substantive_pre_wake_speech(trimmed):
+            if self._has_substantive_pre_wake_speech(
+                trimmed, active_speech_chunks=active_pre_chunks
+            ):
                 self._phase = "capturing_command"
                 self._command_chunks = trimmed
+                self._command_active_chunks = active_pre_chunks
+                self._command_peak_rms = peak_pre_rms
                 self._capture_started_at = now
                 self._last_speech_at = now
                 await_cb = None
@@ -368,6 +554,8 @@ class VoskWakeWordListener:
             else:
                 self._phase = "awaiting_command"
                 self._command_chunks = []
+                self._command_active_chunks = 0
+                self._command_peak_rms = 0.0
                 self._await_started_at = now
                 self._saw_post_wake_silence = False
                 self._last_countdown_emitted = math.ceil(self._awaiting_command_seconds)
@@ -388,15 +576,131 @@ class VoskWakeWordListener:
         with self._lock:
             if self._phase != "capturing_command":
                 return None
+            onset_thresh, _endpoint_thresh = self._compute_vad_thresholds()
             pcm_bytes = b"".join(self._command_chunks)
+            has_speech = (
+                bool(pcm_bytes)
+                and len(pcm_bytes) >= 640
+                and (
+                    self._command_active_chunks >= 2
+                    or self._command_peak_rms >= (onset_thresh * 1.5)
+                )
+            )
             self._command_chunks.clear()
+            self._command_active_chunks = 0
+            self._command_peak_rms = 0.0
             self._phase = "idle"
-            cb = self._on_command_captured
+            captured_cb = self._on_command_captured
+            timeout_cb = self._on_command_timeout
 
         rec.Reset()
-        if cb is not None and pcm_bytes:
-            cb(pcm_bytes, f"utt_{uuid.uuid4().hex[:10]}")
+        if not has_speech:
+            if timeout_cb is not None:
+                timeout_cb()
+            return None
+        if captured_cb is not None:
+            captured_cb(pcm_bytes, f"utt_{uuid.uuid4().hex[:10]}")
         return pcm_bytes
+
+    def _process_awaiting_chunk(
+        self, rec: Any, filtered_data: bytes, rms: float, cur_time: float
+    ) -> bool:
+        timeout_cb = None
+        await_cb = None
+        rem_int = 0
+        with self._lock:
+            onset_thresh, endpoint_thresh = self._compute_vad_thresholds()
+            elapsed_await = cur_time - self._await_started_at
+            self._await_ring.append((filtered_data, rms))
+            frame_count = max(1, len(filtered_data) // 4000)
+
+            if rms < endpoint_thresh:
+                self._saw_post_wake_silence = True
+                self._await_onset_streak = 0
+            elif rms >= onset_thresh:
+                self._await_onset_streak += frame_count
+
+            speech_ready = (
+                elapsed_await >= self._post_ack_suppress_seconds
+                and (self._saw_post_wake_silence or elapsed_await >= 0.65)
+                and (
+                    self._await_onset_streak >= self._min_onset_chunks
+                    or (self._saw_post_wake_silence and rms >= (onset_thresh * 1.5))
+                )
+            )
+            if speech_ready:
+                ring = list(self._await_ring)
+                first_idx = len(ring) - 1
+                for idx in range(len(ring) - 1, -1, -1):
+                    if ring[idx][1] >= endpoint_thresh:
+                        first_idx = idx
+                    else:
+                        break
+                lead_start = first_idx
+                for _ in range(2):
+                    if lead_start > 0 and ring[lead_start - 1][1] < endpoint_thresh:
+                        lead_start -= 1
+                    else:
+                        break
+                seed_items = ring[lead_start:]
+                self._phase = "capturing_command"
+                self._command_chunks = [c for c, _r in seed_items]
+                self._command_active_chunks = sum(
+                    max(1, len(c) // 4000) for c, r in seed_items if r >= onset_thresh
+                )
+                self._command_peak_rms = max((r for _c, r in seed_items), default=rms)
+                self._await_ring.clear()
+                self._await_onset_streak = 0
+                self._capture_started_at = cur_time
+                self._last_speech_at = cur_time
+                started_cb = self._on_command_started
+                break_to_cb = True
+            else:
+                started_cb = None
+                break_to_cb = False
+
+        if break_to_cb:
+            if started_cb is not None:
+                started_cb()
+            return False
+
+        with self._lock:
+            if elapsed_await >= self._awaiting_command_seconds:
+                self._clear_active_state_locked()
+                timeout_cb = self._on_command_timeout
+            else:
+                rem_int = max(1, math.ceil(self._awaiting_command_seconds - elapsed_await))
+                if rem_int != self._last_countdown_emitted:
+                    self._last_countdown_emitted = rem_int
+                    await_cb = self._on_awaiting_command
+
+        if await_cb is not None:
+            await_cb(rem_int)
+        if timeout_cb is not None:
+            rec.Reset()
+            timeout_cb()
+        return False
+
+    def _process_capturing_chunk(
+        self, rec: Any, filtered_data: bytes, rms: float, cur_time: float
+    ) -> bool:
+        with self._lock:
+            onset_thresh, endpoint_thresh = self._compute_vad_thresholds()
+            self._command_chunks.append(filtered_data)
+            self._command_peak_rms = max(self._command_peak_rms, rms)
+            if rms >= endpoint_thresh:
+                self._last_speech_at = cur_time
+                if rms >= onset_thresh:
+                    self._command_active_chunks += max(1, len(filtered_data) // 4000)
+            elapsed = cur_time - self._capture_started_at
+            silence_elapsed = cur_time - self._last_speech_at
+            should_finish = (
+                elapsed >= self._max_command_seconds
+                or silence_elapsed >= self._silence_timeout_seconds
+            )
+        if should_finish:
+            self._finish_command_capture(rec)
+        return False
 
     def process_audio_chunk(
         self,
@@ -405,86 +709,109 @@ class VoskWakeWordListener:
         *,
         now: float | None = None,
     ) -> bool:
-        """Process one 16kHz s16le PCM chunk through rolling buffer, wake, await, or capture."""
+        """Process one 16kHz s16le PCM chunk through DC removal, adaptive VAD, and Vosk wake."""
         cur_time = time.monotonic() if now is None else now
-        rms = self._measure_pcm_rms(data)
 
         with self._lock:
-            self._current_rms = rms
             if self._suppressed_for_tts or self._paused_by_user or cur_time < self._tts_resume_at:
+                return False
+            filtered_data, raw_mean, rms = self._dc_blocker.process_chunk(data)
+            self._current_rms = rms
+            if self._consume_dc_transient(raw_mean, rms):
                 return False
             phase = self._phase
 
         if phase == "awaiting_command":
-            timeout_cb = None
-            await_cb = None
-            rem_int = 0
-            with self._lock:
-                elapsed_await = cur_time - self._await_started_at
-                if rms < self._vad_rms_threshold or elapsed_await >= 0.8:
-                    self._saw_post_wake_silence = True
-                if (
-                    self._saw_post_wake_silence
-                    and elapsed_await >= self._post_ack_suppress_seconds
-                    and rms >= self._vad_rms_threshold
-                ):
-                    self._phase = "capturing_command"
-                    self._command_chunks = [data]
-                    self._capture_started_at = cur_time
-                    self._last_speech_at = cur_time
-                    started_cb = self._on_command_started
-                    break_to_cb = True
-                else:
-                    started_cb = None
-                    break_to_cb = False
-            if break_to_cb:
-                if started_cb is not None:
-                    started_cb()
-                return False
-            with self._lock:
-                if elapsed_await >= self._awaiting_command_seconds:
-                    self._phase = "idle"
-                    self._command_chunks.clear()
-                    timeout_cb = self._on_command_timeout
-                else:
-                    rem_int = max(1, math.ceil(self._awaiting_command_seconds - elapsed_await))
-                    if rem_int != self._last_countdown_emitted:
-                        self._last_countdown_emitted = rem_int
-                        await_cb = self._on_awaiting_command
-            if await_cb is not None:
-                await_cb(rem_int)
-            if timeout_cb is not None:
-                rec.Reset()
-                timeout_cb()
-            return False
+            return self._process_awaiting_chunk(rec, filtered_data, rms, cur_time)
 
         if phase == "capturing_command":
-            with self._lock:
-                self._command_chunks.append(data)
-                if rms >= self._vad_rms_threshold:
-                    self._last_speech_at = cur_time
-                elapsed = cur_time - self._capture_started_at
-                silence_elapsed = cur_time - self._last_speech_at
-                should_finish = (
-                    elapsed >= self._max_command_seconds
-                    or silence_elapsed >= self._silence_timeout_seconds
-                )
-            if should_finish:
-                self._finish_command_capture(rec)
-            return False
+            return self._process_capturing_chunk(rec, filtered_data, rms, cur_time)
 
         with self._lock:
-            self._rolling_buffer.append((data, rms))
+            self._rolling_buffer.append((filtered_data, rms))
+            self._update_noise_floor(rms)
+            _onset_thresh, endpoint_thresh = self._compute_vad_thresholds()
+            was_active = self._vosk_was_active
+            prior_chunks = (
+                list(self._rolling_buffer)[:-1]
+                if (not was_active and rms >= endpoint_thresh)
+                else []
+            )
+            flush_final_on_silence = False
+            if rms < 1.0:
+                if self._vosk_was_active and self._partial_orion_streak >= 1:
+                    flush_final_on_silence = True
+                if self._idle_speech_hangover > 0:
+                    self._idle_speech_hangover -= 1
+                if self._idle_speech_hangover == 0 and self._vosk_was_active:
+                    self._vosk_was_active = False
+                    self._partial_orion_streak = 0
+                    should_reset = True
+                else:
+                    should_reset = False
+                should_decode = False
+            elif rms >= endpoint_thresh:
+                self._idle_speech_hangover = 16  # 2.0s active decode window after speech energy
+                self._vosk_was_active = True
+                should_decode = True
+                should_reset = False
+            elif self._idle_speech_hangover > 0:
+                self._idle_speech_hangover -= 1
+                should_decode = True
+                should_reset = False
+            else:
+                if self._vosk_was_active and self._partial_orion_streak >= 1:
+                    flush_final_on_silence = True
+                should_reset = self._vosk_was_active
+                self._vosk_was_active = False
+                self._partial_orion_streak = 0
+                should_decode = False
 
-        if rms < 1.0:
+        if flush_final_on_silence:
+            fin_text = json.loads(rec.FinalResult() or "{}").get("text", "")
+            self._partial_orion_streak = 0
+            if self._classify_wake_hypothesis(fin_text)[0]:
+                return self._begin_wake_handling(rec, cur_time)
+            if should_reset:
+                rec.Reset()
+                return False
+
+        if should_reset:
+            rec.Reset()
+            return False
+        if not should_decode:
             return False
 
-        if rec.AcceptWaveform(data):
+        # Warm Vosk with up to 2 pre-onset lead-in chunks when waking from quiet idle
+        for lead_chunk, _lead_rms in prior_chunks[-2:]:
+            rec.AcceptWaveform(lead_chunk)
+
+        n_frames = max(1, len(filtered_data) // 4000)
+        matched = False
+        if rec.AcceptWaveform(filtered_data):
             res = json.loads(rec.Result() or "{}")
-            matched = self.matches_phrase(res.get("text", ""))
+            text = res.get("text", "")
+            matched = self._classify_wake_hypothesis(text)[0]
+            self._partial_orion_streak = 0
         else:
             part = json.loads(rec.PartialResult() or "{}")
-            matched = self.matches_phrase(part.get("partial", ""))
+            partial_text = part.get("partial", "")
+            is_wake_cand, mode = self._classify_wake_hypothesis(partial_text)
+            if is_wake_cand:
+                self._partial_orion_streak += n_frames
+                if mode == "phrase":
+                    required_streak = 2
+                elif mode == "trailing_orion":
+                    required_streak = 3
+                else:
+                    # Utterance-initial bare "orion" needs 4 chunks (~0.50s) so brief
+                    # onset hypotheses ("Open..."/"Can you..." -> "orion" -> "[unk]") don't misfire.
+                    required_streak = 4
+                if self._partial_orion_streak >= required_streak:
+                    matched = True
+                    self._partial_orion_streak = 0
+            else:
+                self._partial_orion_streak = 0
 
         if matched:
             return self._begin_wake_handling(rec, cur_time)
@@ -499,7 +826,7 @@ class VoskWakeWordListener:
             target_bytes = int(16000 * 2 * max(0.1, duration_seconds))
             assert proc.stdout is not None
             data = proc.stdout.read(target_bytes)
-            rms = self._measure_pcm_rms(data)
+            _filtered, _raw_mean, rms = StreamingDcBlocker().process_chunk(data)
             with self._lock:
                 self._current_rms = rms
             return rms
@@ -522,6 +849,7 @@ class VoskWakeWordListener:
             )
             with self._lock:
                 self._proc = proc
+                self._reset_stream_preprocessing()
                 self._capture_status = "listening"
                 self._last_init_at = datetime.now(UTC).isoformat()
 
@@ -557,6 +885,10 @@ class VoskWakeWordListener:
                 self._running = False
                 self._phase = "idle"
                 self._command_chunks.clear()
+                self._command_active_chunks = 0
+                self._command_peak_rms = 0.0
+                self._await_ring.clear()
+                self._await_onset_streak = 0
                 if self._capture_status == "listening":
                     self._capture_status = "paused" if self._paused_by_user else "stopped"
             if proc is not None and proc.poll() is None:

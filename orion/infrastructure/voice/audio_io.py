@@ -25,6 +25,84 @@ class WavAudioStats:
     file_size: int
 
 
+class StreamingDcBlocker:
+    """First-order IIR DC-offset blocker preserving 16-bit s16le mono PCM format."""
+
+    def __init__(self, coeff: float = 0.995) -> None:
+        self._coeff = float(coeff)
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._initialized = False
+
+    def reset(self) -> None:
+        """Reset filter state at capture stream boundaries."""
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._initialized = False
+
+    def process_chunk(self, pcm_s16le: bytes) -> tuple[bytes, float, float]:
+        """Strip DC offset from s16le PCM and return (filtered_bytes, raw_mean, ac_rms)."""
+        count = len(pcm_s16le) // 2
+        if count == 0:
+            return pcm_s16le, 0.0, 0.0
+        samples = struct.unpack(f"<{count}h", pcm_s16le[: count * 2])
+        raw_mean = sum(samples) / count
+
+        px = self._prev_x
+        py = self._prev_y
+        init = self._initialized
+        coeff = self._coeff
+        out = [0] * count
+        sq_sum = 0.0
+
+        for idx, sample in enumerate(samples):
+            fx = float(sample)
+            if not init:
+                px = fx
+                py = 0.0
+                init = True
+            y = fx - px + coeff * py
+            px = fx
+            py = y
+            iy = round(y)
+            if iy > 32767:
+                iy = 32767
+            elif iy < -32768:
+                iy = -32768
+            out[idx] = iy
+            sq_sum += iy * iy
+
+        self._prev_x = px
+        self._prev_y = py
+        self._initialized = init
+        ac_rms = math.sqrt(sq_sum / count)
+        tail = pcm_s16le[count * 2 :]
+        return struct.pack(f"<{count}h", *out) + tail, raw_mean, ac_rms
+
+
+def _remove_wav_dc_offset_if_present(wav_path: Path) -> None:
+    """Strip significant DC bias/startup offset from a captured 16kHz mono WAV in place."""
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        return
+    with wave.open(str(wav_path), "rb") as w:
+        rate = w.getframerate()
+        ch = w.getnchannels()
+        width = w.getsampwidth()
+        frames = w.readframes(w.getnframes())
+    if rate != 16000 or ch != 1 or width != 2 or len(frames) < 2:
+        return
+    count = len(frames) // 2
+    samples = struct.unpack(f"<{count}h", frames[: count * 2])
+    if abs(sum(samples) / count) < 50.0:
+        return
+    filtered, _mean, _rms = StreamingDcBlocker().process_chunk(frames)
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(ch)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(filtered)
+
+
 def measure_wav_stats(wav_path: Path) -> WavAudioStats:
     """Validate WAV format and measure duration, RMS, and peak amplitude."""
     if not wav_path.is_file() or wav_path.stat().st_size <= 44:
@@ -156,6 +234,7 @@ class PipeWireAudioInput:
             raise RuntimeError(
                 f"Audio capture failed (exit={proc.returncode}): {stderr_text or 'no details'}"
             )
+        _remove_wav_dc_offset_if_present(wav)
         stats = measure_wav_stats(wav)
         if stats.peak == 0:
             raise RuntimeError(
